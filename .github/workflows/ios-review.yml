@@ -1,6 +1,7 @@
 # Sends an iPhone build that is already in App Store Connect (from "iOS TestFlight") to Apple for App Store review.
 # Runs by hand only: Actions tab > iOS App Store review > Run workflow. "check" only reads and shows what Apple has
-# (and what is missing); "submit" makes the version, attaches the build, sets "What's new" and sends it for review.
+# (and what is missing); "submit" makes the version, attaches the build, sets "What's new" and sends it for review;
+# "replace" first takes back a version still waiting in Apple's queue (the queue starts again), then submits.
 # Uses the same App Store Connect key secrets as the TestFlight build. Logs show no personal data (public repo).
 name: iOS App Store review
 
@@ -8,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: check (read only) or submit (send for review)
+        description: check (read only), submit (send for review) or replace (swap a version still waiting for this one)
         type: choice
-        options: [check, submit]
+        options: [check, submit, replace]
         default: check
       version:
         description: App version, e.g. 1.7.0
@@ -28,7 +29,7 @@ permissions:
 jobs:
   review:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

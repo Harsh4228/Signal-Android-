@@ -3,6 +3,8 @@
 //
 //   node scripts/asc-review.mjs check  <version> <build>              what App Store Connect has (read only)
 //   node scripts/asc-review.mjs submit <version> <build> "<what's new>"  version + build + notes, sent for review
+//   node scripts/asc-review.mjs replace <version> <build> "<what's new>" like submit, but first takes a version that
+//        is still WAITING_FOR_REVIEW back from Apple (never one Apple is reviewing) — the review queue starts again
 //
 // The repository is public, so its logs are too: this prints only states, counts and yes / no — never contact
 // details, the reviewer's demo login or any key.
@@ -11,8 +13,8 @@ import { createPrivateKey, sign } from 'node:crypto';
 const [mode, version, build, whatsNew = ''] = process.argv.slice(2);
 const BUNDLE_ID = 'com.gosite.cellmate';
 const { ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8 } = process.env;
-if (!['check', 'submit'].includes(mode) || !/^\d+\.\d+\.\d+$/.test(version ?? '') || !/^\d+$/.test(build ?? '')) {
-  console.error('usage: asc-review.mjs check|submit <x.y.z> <build> ["what\'s new"]');
+if (!['check', 'submit', 'replace'].includes(mode) || !/^\d+\.\d+\.\d+$/.test(version ?? '') || !/^\d+$/.test(build ?? '')) {
+  console.error('usage: asc-review.mjs check|submit|replace <x.y.z> <build> ["what\'s new"]');
   process.exit(2);
 }
 if (!ASC_KEY_ID || !ASC_ISSUER_ID || !ASC_KEY_P8) {
@@ -54,13 +56,13 @@ const app = (await api('GET', `/v1/apps?filter[bundleId]=${BUNDLE_ID}&limit=1`))
 if (!app) throw new Error(`No app with bundle id ${BUNDLE_ID} in App Store Connect`);
 console.log(`App: ${app.attributes.name} (${BUNDLE_ID})`);
 
-const versions = (await api('GET', `/v1/apps/${app.id}/appStoreVersions?filter[platform]=IOS&limit=20`)).data ?? [];
+let versions = (await api('GET', `/v1/apps/${app.id}/appStoreVersions?filter[platform]=IOS&limit=20`)).data ?? [];
 const stateOf = (v) => v.attributes.appVersionState ?? v.attributes.appStoreState;
 console.log('Versions:', versions.length ? versions.map((v) => `${v.attributes.versionString} ${stateOf(v)}`).join(', ') : 'none');
 const released = versions.some((v) => ['READY_FOR_SALE', 'READY_FOR_DISTRIBUTION', 'REPLACED_WITH_NEW_VERSION'].includes(stateOf(v)));
 console.log(`Ever released on the App Store: ${released ? 'yes' : 'no (this is the first submission)'}`);
 const EDITABLE = ['PREPARE_FOR_SUBMISSION', 'DEVELOPER_REJECTED', 'REJECTED', 'METADATA_REJECTED', 'INVALID_BINARY', 'DEVELOPER_ACTION_NEEDED'];
-const inReview = versions.find((v) => ['WAITING_FOR_REVIEW', 'IN_REVIEW', 'READY_FOR_REVIEW', 'PENDING_APPLE_RELEASE'].includes(stateOf(v)));
+let inReview = versions.find((v) => ['WAITING_FOR_REVIEW', 'IN_REVIEW', 'READY_FOR_REVIEW', 'PENDING_APPLE_RELEASE'].includes(stateOf(v)));
 if (inReview) console.log(`Already with Apple: ${inReview.attributes.versionString} (${stateOf(inReview)})`);
 
 const builds = (await api('GET', `/v1/builds?filter[app]=${app.id}&filter[preReleaseVersion.version]=${version}&filter[version]=${build}&limit=1`)).data ?? [];
@@ -102,8 +104,31 @@ if (info) {
 if (mode === 'check') process.exit(0);
 
 // ---- submit
-if (inReview) throw new Error(`${inReview.attributes.versionString} is already with Apple (${stateOf(inReview)}): nothing sent`);
 if (!b || b.attributes.processingState !== 'VALID') throw new Error(`Build ${version} (${build}) is not ready (${b?.attributes.processingState ?? 'not found'})`);
+
+// replace: a version still waiting in Apple's queue is taken back (its review submission cancelled) so the newer
+// build can go instead. One that Apple is already reviewing, or has approved, is never touched.
+if (inReview && mode === 'replace') {
+  if (stateOf(inReview) !== 'WAITING_FOR_REVIEW') throw new Error(`${inReview.attributes.versionString} is ${stateOf(inReview)}: only a version still waiting can be replaced`);
+  const waiting = (await api('GET', `/v1/reviewSubmissions?filter[app]=${app.id}&filter[platform]=IOS&filter[state]=WAITING_FOR_REVIEW&limit=5`)).data ?? [];
+  if (!waiting.length) throw new Error('No waiting review submission found to take back');
+  for (const s of waiting) await api('PATCH', `/v1/reviewSubmissions/${s.id}`, { data: { type: 'reviewSubmissions', id: s.id, attributes: { canceled: true } } });
+  console.log(`\nTook ${inReview.attributes.versionString} back from Apple's queue`);
+  // Apple needs a moment to finish the cancel: wait until the version can be edited again (at most 3 minutes)
+  const takenBack = inReview.id;
+  for (let i = 0; i < 36; i++) {
+    await new Promise((r) => setTimeout(r, 5000));
+    versions = (await api('GET', `/v1/apps/${app.id}/appStoreVersions?filter[platform]=IOS&limit=20`)).data ?? [];
+    const v = versions.find((x) => x.id === takenBack);
+    const busy = (await api('GET', `/v1/reviewSubmissions?filter[app]=${app.id}&filter[platform]=IOS&filter[state]=CANCELING,WAITING_FOR_REVIEW&limit=5`)).data ?? [];
+    if (v && EDITABLE.includes(stateOf(v)) && !busy.length) break;
+    if (i === 35) throw new Error(`Apple has not finished taking ${inReview.attributes.versionString} back (${v ? stateOf(v) : '?'}) — run replace again in a few minutes`);
+  }
+  console.log(`${inReview.attributes.versionString} is editable again`);
+  inReview = null;
+  target = versions.find((v) => v.attributes.versionString === version) ?? versions.find((v) => EDITABLE.includes(stateOf(v)));
+}
+if (inReview) throw new Error(`${inReview.attributes.versionString} is already with Apple (${stateOf(inReview)}): nothing sent`);
 
 if (!target) {
   target = (await api('POST', '/v1/appStoreVersions', {
