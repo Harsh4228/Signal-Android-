@@ -53,6 +53,8 @@ const pickedFiles = new Map<string, Map<string, Picked>>();
 /** An answer that failed to send keeps its id: sending the same text again cannot add it twice in the MES */
 const replyIds = new Map<string, { text: string; id: string }>();
 const OPEN_STATUSES: QuoteStatus[] = ['RECEIVED', 'IN_PROGRESS', 'NEED_INFO', 'QUOTED'];
+/** Won / lost can be marked once a quotation was sent — also while the shop's question waits */
+const decidable = (q: { status: QuoteStatus; revision: number }) => q.status === 'QUOTED' || (q.status === 'NEED_INFO' && q.revision >= 0);
 const when = (iso: string) => {
   const d = new Date(iso);
   return `${d.toLocaleDateString()} ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
@@ -361,7 +363,7 @@ export function QuotationsScreen({ navigate, onToast }: { navigate: (r: Route) =
                 <View style={[s.row, { gap: 8, flexWrap: 'wrap' }]}>
                   {q.revision >= 0 && <Button title="Open quotation" variant="primary" icon={FileText} busy={busy === q.id} onPress={() => void openPdf(q)} />}
                   {!!q.waitingFiles?.length && <Button title="Send files again" icon={Paperclip} busy={busy === q.id} onPress={() => void retryFiles(q)} />}
-                  {q.status === 'QUOTED' && (
+                  {decidable(q) && (
                     <>
                       <Button title="Won" icon={Trophy} disabled={busy === q.id} onPress={() => outcome(q, 'WON')} />
                       <Button title="Lost" icon={XCircle} disabled={busy === q.id} onPress={() => outcome(q, 'LOST')} />

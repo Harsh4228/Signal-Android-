@@ -40,6 +40,8 @@ const pickedFiles = new Map<string, Map<string, File>>();
 /** An answer that failed to send keeps its id: sending the same text again cannot add it twice in the MES */
 const replyIds = new Map<string, { text: string; id: string }>();
 const OPEN_STATUSES: QuoteStatus[] = ['RECEIVED', 'IN_PROGRESS', 'NEED_INFO', 'QUOTED'];
+/** Won / lost can be marked once a quotation was sent — also while the shop's question waits */
+const decidable = (q: { status: QuoteStatus; revision: number }) => q.status === 'QUOTED' || (q.status === 'NEED_INFO' && q.revision >= 0);
 
 /** The shop's questions and the answers on one request; the question the shop waits on stands out */
 function QuoteThread({ q }: { q: QuoteView }) {
@@ -288,7 +290,7 @@ export function QuotationsPanel({ onClose, onToast, mesName }: { onClose: () => 
                         {busy === q.id ? <Loader2 size={15} className="spin" /> : <FileText size={15} />} Open quotation
                       </button>
                     )}
-                    {q.status === 'QUOTED' && (
+                    {decidable(q) && (
                       <>
                         <button disabled={busy === q.id} onClick={() => void outcome(q, 'WON')}>
                           <Trophy size={15} /> Won
@@ -298,7 +300,7 @@ export function QuotationsPanel({ onClose, onToast, mesName }: { onClose: () => 
                         </button>
                       </>
                     )}
-                    {open && q.status !== 'QUOTED' && q.requestedBy === c.account?.username && (
+                    {open && !decidable(q) && q.requestedBy === c.account?.username && (
                       <button className="danger-text" disabled={busy === q.id} onClick={() => void outcome(q, 'CANCELLED')}>
                         <Undo2 size={15} /> Withdraw
                       </button>
