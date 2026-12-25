@@ -10,7 +10,7 @@ export type BusEvent =
   /** The user connected to another instance; close any older socket here. */
   | { type: 'connected'; user: string }
   /** Tell these users (null = everyone) to reload their groups / the org policy. */
-  | { type: 'refresh'; users: string[] | null; what: 'groups' | 'policy' };
+  | { type: 'refresh'; users: string[] | null; what: 'groups' | 'policy' | 'quotes' };
 
 export interface Bus {
   publish(e: BusEvent): Promise<void>;

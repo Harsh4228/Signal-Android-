@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomBytes, scrypt, timingSafeEqual, type ScryptOptions } from 'node:crypto';
 import { createReadStream, createWriteStream, mkdirSync, promises as fs } from 'node:fs';
 import { once } from 'node:events';
+import { Readable, Transform } from 'node:stream';
 import http from 'node:http';
 import { dirname, extname, join, resolve as resolvePath, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -93,6 +94,15 @@ import {
   type PublicConfig,
   type PushKind,
   type PushTokenRequest,
+  QUOTE_MAX_FILES,
+  QUOTE_MAX_FILE_BYTES,
+  quoteFileAllowed,
+  type NewQuoteRequest,
+  type QuoteAccess,
+  type QuoteFileKind,
+  type QuoteList,
+  type QuoteUploadTicket,
+  type QuoteView,
   fromBase64,
   generatePassword,
   inviteCode,
@@ -377,6 +387,50 @@ function checkMemberList(v: unknown): string[] {
   const list = [...new Set(v.map((u) => String(u).trim().toLowerCase()))];
   for (const u of list) if (!USERNAME_RE.test(u)) throw new HttpError(400, `Invalid ID: ${u}`);
   return list.sort();
+}
+
+/** A new quote request from the app, checked before it goes to the CNC MES (which checks it again). */
+function checkQuoteRequest(raw: unknown): NewQuoteRequest {
+  const b = (raw ?? {}) as Record<string, unknown>;
+  const text = (key: string, max: number, required: boolean): string | null => {
+    const v = b[key];
+    if (v === undefined || v === null || v === '') {
+      if (required) throw new HttpError(400, `${key} is required`);
+      return null;
+    }
+    if (typeof v !== 'string' || !v.trim() || v.trim().length > max) throw new HttpError(400, `${key}: up to ${max} characters`);
+    return v.trim();
+  };
+  if (typeof b.externalId !== 'string' || !/^[A-Za-z0-9_-]{8,100}$/.test(b.externalId)) throw new HttpError(400, 'bad request id');
+  const quantities = Array.isArray(b.quantities) ? b.quantities : [];
+  if (!quantities.length || quantities.length > 6 || !quantities.every((q) => Number.isInteger(q) && q >= 1 && q <= 10_000_000)) {
+    throw new HttpError(400, 'Give 1 to 6 quantities (whole pieces)');
+  }
+  const neededBy = text('neededBy', 10, false);
+  if (neededBy && !/^\d{4}-\d{2}-\d{2}$/.test(neededBy)) throw new HttpError(400, 'neededBy: YYYY-MM-DD');
+  const files = Array.isArray(b.files) ? b.files : [];
+  if (files.length > QUOTE_MAX_FILES) throw new HttpError(400, `Up to ${QUOTE_MAX_FILES} files`);
+  const checked = files.map((f) => {
+    const x = (f ?? {}) as { kind?: unknown; fileName?: unknown; sizeBytes?: unknown };
+    if (x.kind !== 'DRAWING' && x.kind !== 'MODEL' && x.kind !== 'OTHER') throw new HttpError(400, 'bad file kind');
+    if (typeof x.fileName !== 'string' || !x.fileName.trim() || x.fileName.length > 200) throw new HttpError(400, 'bad file name');
+    if (!quoteFileAllowed(x.kind, x.fileName)) throw new HttpError(400, `${x.fileName}: this kind of file is not accepted`);
+    if (!Number.isInteger(x.sizeBytes) || (x.sizeBytes as number) < 1 || (x.sizeBytes as number) > QUOTE_MAX_FILE_BYTES) {
+      throw new HttpError(400, `${x.fileName}: a file may be ${QUOTE_MAX_FILE_BYTES / 1024 / 1024} MB at most`);
+    }
+    return { kind: x.kind as QuoteFileKind, fileName: x.fileName.trim(), sizeBytes: x.sizeBytes as number };
+  });
+  return {
+    externalId: b.externalId,
+    customerName: text('customerName', 255, true)!,
+    partName: text('partName', 255, true)!,
+    partNo: text('partNo', 100, false),
+    material: text('material', 255, false),
+    quantities: quantities as number[],
+    neededBy,
+    notes: text('notes', 4000, false),
+    files: checked,
+  };
 }
 
 /** The owner's pending password reset (meta 'owner_reset'): code hash, made / valid until, wrong tries. */
@@ -1069,7 +1123,7 @@ export function createMeetMeServer(
   }
 
   /** Ask connected users (null = everyone) to reload groups / policy, on every server instance. */
-  async function notify(users: string[] | null, what: 'groups' | 'policy') {
+  async function notify(users: string[] | null, what: 'groups' | 'policy' | 'quotes') {
     for (const [u, ws] of online) if (!users || users.includes(u)) frame(ws, { type: 'refresh', what });
     await bus.publish({ type: 'refresh', users, what }).catch((e) => console.error('bus publish failed', e));
   }
@@ -1120,6 +1174,10 @@ export function createMeetMeServer(
     return diskCheck.ok;
   }
   const uploadLimit = new RateLimiter(120, 3600_000);
+  // Quote requests to the CNC MES: each costs the company money, so a slip of the finger can't send a flood
+  const quoteLimit = new RateLimiter(30, 3600_000);
+  /** MES event ids already handled (the MES retries until it hears back) */
+  const seenMesEvents = new Map<string, number>();
   const reportLimit = new RateLimiter(20, 3600_000);
   const shareLogLimit = new RateLimiter(300, 3600_000);
   const backupLimit = new RateLimiter(60, 3600_000);
@@ -1257,6 +1315,31 @@ export function createMeetMeServer(
       if (path === '/v1/integrations/mes/revoked') {
         await mes.forget(co);
         await audit('', 'mes.disconnected', co || 'server', 'the CNC MES ended the connection');
+        return send(200, { ok: true });
+      }
+      // Quote requests changed in the MES (status, quotation sent): tell the requester's apps to reload, and wake them
+      // with a content-free push when a quotation arrived. Only people of this link's company; each event once.
+      if (path === '/v1/integrations/mes/events') {
+        let events: unknown[] = [];
+        try {
+          const parsed = JSON.parse(raw.toString('utf8') || '{}') as { events?: unknown };
+          if (Array.isArray(parsed.events)) events = parsed.events.slice(0, 200);
+        } catch {
+          throw new HttpError(400, 'bad JSON');
+        }
+        const reload = new Set<string>();
+        const wake = new Set<string>();
+        for (const raw of events) {
+          const e = raw as { id?: unknown; kind?: unknown; requestedBy?: unknown };
+          if (typeof e.id !== 'string' || typeof e.requestedBy !== 'string' || companyOf(e.requestedBy) !== co) continue;
+          if (seenMesEvents.has(e.id)) continue;
+          seenMesEvents.set(e.id, Date.now());
+          reload.add(e.requestedBy);
+          if (e.kind === 'QUOTE') wake.add(e.requestedBy);
+        }
+        if (seenMesEvents.size > 5000) for (const k of [...seenMesEvents.keys()].slice(0, seenMesEvents.size - 5000)) seenMesEvents.delete(k);
+        if (reload.size) await notify([...reload], 'quotes');
+        for (const u of wake) if (!online.has(u)) void sendPush(u, 'message');
         return send(200, { ok: true });
       }
       throw new HttpError(404, 'not found');
@@ -2149,6 +2232,105 @@ export function createMeetMeServer(
       throw new HttpError(404, 'not found');
     }
 
+    // ---- Quotations: quote requests to the company's connected CNC MES (README: CNC MES connection). Needs the
+    // Quotations right. The MES keeps the requests — nothing about them is stored here — and the drawings go from
+    // the device straight to the MES with a short ticket, so this server never sees them.
+    if (path === '/v1/quotes' || path.startsWith('/v1/quotes/')) {
+      const co = companyOf(me);
+      const user = (await db.getUser(me))!;
+      const allowed = (await rightsOf(user)).all.quotations;
+      const link = await mes.state(co);
+      const connected = link?.status === 'ACTIVE';
+      if (method === 'GET' && path === '/v1/quotes/access') {
+        const access: QuoteAccess = { connected, allowed, mesCompanyName: connected ? link!.mesCompanyName : null };
+        return send(200, access);
+      }
+      if (!allowed) throw new HttpError(403, 'You do not have the Quotations right. Ask your admin (Admin → Rights).');
+      if (!connected) throw new HttpError(409, 'The CNC MES is not connected. Ask your admin (Admin → CNC MES).');
+      const admin = await isAdminUser(me);
+      // The browser app may only talk to this server (its security policy), so there a file goes through here on
+      // its way to / from the MES: streamed, never stored, and only to this company's MES file links.
+      if (path === '/v1/quotes/relay' && (method === 'PUT' || method === 'GET')) {
+        const to = url.searchParams.get('to') ?? '';
+        const base = `${link!.mesUrl.replace(/\/$/, '')}/chat-files/`;
+        if (!to.startsWith(base) || to.length > 2000 || !/^[A-Za-z0-9_.-]+$/.test(to.slice(base.length))) throw new HttpError(400, 'Not a file link of your CNC MES');
+        let size = 0;
+        const body = method === 'PUT'
+          ? Readable.toWeb(req.pipe(new Transform({
+              transform(chunk: Buffer, _enc, done) {
+                size += chunk.length;
+                done(size > QUOTE_MAX_FILE_BYTES ? new HttpError(413, 'File too large') : null, chunk);
+              },
+            })))
+          : undefined;
+        let upstream: Response;
+        try {
+          upstream = await fetch(to, {
+            method,
+            ...(body ? { body: body as unknown as BodyInit, duplex: 'half', headers: { 'content-type': 'application/octet-stream' } } : {}),
+            signal: AbortSignal.timeout(10 * 60_000),
+          } as RequestInit);
+        } catch {
+          throw new HttpError(502, 'The CNC MES cannot be reached right now. Try again in a minute.');
+        }
+        res.writeHead(upstream.status, {
+          'content-type': upstream.headers.get('content-type') ?? 'application/octet-stream',
+          ...(upstream.headers.get('content-disposition') ? { 'content-disposition': upstream.headers.get('content-disposition')! } : {}),
+          'cache-control': 'no-store',
+        });
+        if (upstream.body) Readable.fromWeb(upstream.body as never).pipe(res);
+        else res.end();
+        return;
+      }
+      try {
+        if (method === 'GET' && path === '/v1/quotes') {
+          const page = Math.max(1, Math.min(10_000, Math.floor(Number(url.searchParams.get('page') ?? 1)) || 1));
+          // Admins may look at everyone's requests; everyone else sees their own
+          const q = new URLSearchParams({ page: String(page) });
+          if (!(admin && url.searchParams.get('all') === '1')) q.set('requestedBy', me);
+          return send(200, await mes.call<QuoteList>(co, 'GET', `/chat-link/requests?${q}`));
+        }
+        if (method === 'POST' && path === '/v1/quotes') {
+          if (!quoteLimit.allow(me)) throw new HttpError(429, 'Too many quote requests in an hour. Wait a little.');
+          const input = checkQuoteRequest(await readJson(req, 64 * 1024));
+          const out = await mes.call<{ request: QuoteView; uploads: QuoteUploadTicket[] }>(co, 'POST', '/chat-link/requests', {
+            ...input, requestedBy: me, requestedByName: user.display_name || shortId(me),
+          });
+          await audit(me, 'quote.requested', co || 'server', `${out.request.requestNo}: ${input.partName} for ${input.customerName}`);
+          return send(201, out);
+        }
+        if ((m = path.match(/^\/v1\/quotes\/([A-Za-z0-9_-]{8,100})(?:\/(uploads|pdf|outcome))?$/))) {
+          const id = m[1]!;
+          const action = m[2];
+          const r = await mes.call<QuoteView>(co, 'GET', `/chat-link/requests/${id}`);
+          // The requester, or an admin of the company; for anyone else it does not exist
+          if (r.requestedBy !== me && !admin) throw new HttpError(404, 'not found');
+          if (method === 'GET' && !action) return send(200, r);
+          if (method === 'POST' && action === 'uploads') {
+            if (r.requestedBy !== me) throw new HttpError(403, 'Only the person who sent the request can add its files');
+            return send(200, await mes.call<{ uploads: QuoteUploadTicket[] }>(co, 'POST', `/chat-link/requests/${id}/uploads`, {}));
+          }
+          if (method === 'POST' && action === 'pdf') {
+            const b = (await readJson(req)) as { revision?: unknown };
+            const revision = Number.isInteger(b.revision) && (b.revision as number) >= 0 ? (b.revision as number) : undefined;
+            return send(200, await mes.call(co, 'POST', `/chat-link/requests/${id}/pdf`, revision === undefined ? {} : { revision }));
+          }
+          if (method === 'POST' && action === 'outcome') {
+            const b = (await readJson(req)) as { status?: unknown };
+            if (b.status !== 'WON' && b.status !== 'LOST' && b.status !== 'CANCELLED') throw new HttpError(400, 'status must be WON, LOST or CANCELLED');
+            const out = await mes.call<QuoteView>(co, 'POST', `/chat-link/requests/${id}/outcome`, { status: b.status, by: me });
+            await audit(me, 'quote.outcome', co || 'server', `${r.requestNo}: ${String(b.status).toLowerCase()}`);
+            await notify([...new Set([r.requestedBy, me])], 'quotes');
+            return send(200, out);
+          }
+        }
+      } catch (e) {
+        if (e instanceof MesError) throw new HttpError(e.status, e.message);
+        throw e;
+      }
+      throw new HttpError(404, 'not found');
+    }
+
     // ---- admin: employee accounts (of the admin's own company) ----
     if (path.startsWith('/v1/admin/')) {
       if (!(await isAdminUser(me))) throw new HttpError(403, 'admin only');
@@ -2738,19 +2920,28 @@ export function createMeetMeServer(
           if (Date.now() - last < 20_000) return;
           lastMessagePush.set(to, Date.now());
         }
-        const user = await db.getUser(to);
-        if (!user?.push_token) return;
-        // Browsers (web app) get Web Push, the iPhone app Apple's push, Android Firebase.
-        const sender = user.push_token.startsWith(WEB_PUSH_PREFIX)
-          ? (await webPush).sender
-          : user.push_token.startsWith(APNS_PREFIX)
-            ? apns
-            : push;
-        if (!sender) return;
-        if ((await sender.send(user.push_token, kind)) === 'invalid') await db.setPushToken(to, null);
+        await sendPush(to, kind);
       })().catch((e) => console.error('push failed', e));
     }, config.pushDelayMs ?? (kind === 'call' ? 1500 : 3000));
     pushTimers.add(t);
+  }
+
+  /** One content-free push to the person's device, now. */
+  async function sendPush(to: string, kind: PushKind) {
+    try {
+      const user = await db.getUser(to);
+      if (!user?.push_token) return;
+      // Browsers (web app) get Web Push, the iPhone app Apple's push, Android Firebase.
+      const sender = user.push_token.startsWith(WEB_PUSH_PREFIX)
+        ? (await webPush).sender
+        : user.push_token.startsWith(APNS_PREFIX)
+          ? apns
+          : push;
+      if (!sender) return;
+      if ((await sender.send(user.push_token, kind)) === 'invalid') await db.setPushToken(to, null);
+    } catch (e) {
+      console.error('push failed', e);
+    }
   }
 
   /** Hand a freshly queued envelope to the recipient's socket here, or to the instance that has it. */

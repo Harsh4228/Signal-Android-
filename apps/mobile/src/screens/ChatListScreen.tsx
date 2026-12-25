@@ -5,7 +5,7 @@ import { appLock, useLock } from '../messenger';
 let lockedOpen = false;
 import { useEffect, useState } from 'react';
 import { Alert, FlatList, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
-import { Lock, LockOpen, PenLine, Archive, ArchiveRestore, BellOff, Ban, Bell, Building2, ChevronDown, ChevronLeft, Eraser, StarOff, Trash2, UsersRound, X, EllipsisVertical, Headset, ListPlus, ListX, Pencil, Plus, Megaphone, Pin, PinOff, ShoppingBag, Star, MessageSquarePlus, Search, Settings, ShieldCheck } from 'lucide-react-native';
+import { Lock, LockOpen, PenLine, Archive, ArchiveRestore, BellOff, Ban, Bell, Building2, ChevronDown, ChevronLeft, Eraser, StarOff, Trash2, UsersRound, X, EllipsisVertical, Headset, ListPlus, ListX, Pencil, Plus, Megaphone, Pin, PinOff, ShoppingBag, Star, MessageSquarePlus, Search, Settings, ShieldCheck, FileText } from 'lucide-react-native';
 import { MessengerClient, isGroupKey, type ChatList } from '@meetme/core';
 import { client, useClient } from '../messenger';
 import { colors, s } from '../theme';
@@ -80,6 +80,12 @@ export function ChatListScreen({ navigate, onError }: { navigate: (r: Route) => 
     }
   };
   const online = c.status === 'online';
+  // Quotations: in the menu when the company's CNC MES is connected and I have the right (asked again when back online)
+  const [quotesOn, setQuotesOn] = useState(false);
+  useEffect(() => {
+    if (!online) return;
+    client.getQuoteAccess().then((a) => setQuotesOn(a.connected && a.allowed), () => setQuotesOn(false));
+  }, [online, c.isAdmin]);
   const statusColor = c.banned ? colors.danger : online ? colors.online : c.status === 'connecting' ? '#f79009' : colors.danger;
 
   return (
@@ -391,6 +397,7 @@ export function ChatListScreen({ navigate, onError }: { navigate: (r: Route) => 
               : []),
             { icon: Star, label: 'Starred messages', onPress: () => navigate({ name: 'starred' }) },
             { icon: ShoppingBag, label: 'My catalog', onPress: () => navigate({ name: 'catalog' }) },
+            ...(quotesOn && online ? [{ icon: FileText, label: 'Quotations', onPress: () => navigate({ name: 'quotes' }) }] : []),
             { icon: Settings, label: 'Settings', onPress: () => navigate({ name: 'settings' }) },
           ]}
         />

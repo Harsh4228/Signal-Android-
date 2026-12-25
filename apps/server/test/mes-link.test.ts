@@ -36,10 +36,16 @@ test('pasted codes and MES addresses are checked', () => {
 interface FakeLink { id: string; status: string; secretHash: string; priv: string; pub: string; key?: Buffer; peerUrl?: string; code?: string }
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 
+interface FakeRequest { id: string; requestNo: string; status: string; requestedBy: string; requestedByName: string; partName: string; customerName: string; revision: number; body: Record<string, unknown> }
+
 function fakeMes() {
   let link: FakeLink | null = null;
   const nonces = new NonceBook();
   const calls: string[] = [];
+  const requests: FakeRequest[] = [];
+  const uploads = new Map<string, { requestId: string; fileName: string; size: number; got?: Buffer }>();
+  let base = '';
+  const view = (r: FakeRequest) => ({ ...r.body, id: r.id, requestNo: r.requestNo, status: r.status, requestedBy: r.requestedBy, requestedByName: r.requestedByName, revision: r.revision, revisions: [], files: [], waitingFiles: [] });
   const server = http.createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
@@ -50,6 +56,19 @@ function fakeMes() {
     };
     const path = req.url ?? '';
     calls.push(`${req.method} ${path} ${req.headers['x-tenant'] ?? ''}`);
+    // The device's own upload: only the ticket in the address (no signature, no company header)
+    const ticket = path.match(/^\/api\/v1\/chat-files\/(.+)$/)?.[1];
+    if (req.method === 'PUT' && ticket) {
+      const u = uploads.get(ticket);
+      if (!u || u.got) return reply(409, { success: false, message: 'This file has already been sent' });
+      if (raw.length > u.size) return reply(413, { success: false, message: 'The file is bigger than announced' });
+      u.got = raw;
+      return reply(201, { fileName: u.fileName, sizeBytes: raw.length });
+    }
+    if (req.method === 'GET' && ticket === 'pdf-ticket') {
+      res.writeHead(200, { 'content-type': 'application/pdf', 'content-disposition': 'inline; filename="q.pdf"' });
+      return res.end('%PDF-1.4 fake quotation');
+    }
     if (req.headers['x-tenant'] !== 'acme') return reply(400, { success: false, message: 'Enter your company code' });
     if (req.method === 'POST' && path === '/api/v1/chat-link/pair') {
       const b = JSON.parse(raw.toString()) as { linkId: string; secret: string; publicKey: string; url: string };
@@ -72,13 +91,63 @@ function fakeMes() {
       link!.status = 'REVOKED';
       return reply(200, { status: 'REVOKED' });
     }
+    if (link!.status !== 'ACTIVE') return reply(401, { success: false, message: 'not connected' });
+    if (req.method === 'POST' && path === '/api/v1/chat-link/requests') {
+      const b = JSON.parse(raw.toString()) as Record<string, unknown> & { externalId: string; requestedBy: string; requestedByName: string; partName: string; customerName: string; files: { fileName: string; sizeBytes: number; kind: string }[] };
+      let r = requests.find((x) => x.id === b.externalId);
+      if (!r) {
+        r = { id: b.externalId, requestNo: `CQ-26-${String(requests.length + 1).padStart(5, '0')}`, status: 'RECEIVED', requestedBy: b.requestedBy, requestedByName: b.requestedByName, partName: b.partName, customerName: b.customerName, revision: -1, body: b };
+        requests.push(r);
+      }
+      const tickets = b.files.map((f, i) => {
+        const t = `${r!.id}-${i}.${randomBytes(8).toString('hex')}`;
+        uploads.set(t, { requestId: r!.id, fileName: f.fileName, size: f.sizeBytes });
+        return { id: `u${i}`, kind: f.kind, fileName: f.fileName, sizeBytes: f.sizeBytes, url: `${base}/api/v1/chat-files/${t}`, expiresAt: new Date(Date.now() + 300_000).toISOString() };
+      });
+      return reply(201, { request: view(r), uploads: tickets });
+    }
+    const list = path.match(/^\/api\/v1\/chat-link\/requests\?(.*)$/);
+    if (req.method === 'GET' && list) {
+      const q = new URLSearchParams(list[1]);
+      const rows = requests.filter((r) => !q.get('requestedBy') || r.requestedBy === q.get('requestedBy')).map(view);
+      return reply(200, { rows, total: rows.length, page: Number(q.get('page')), pageSize: 30 });
+    }
+    const one = path.match(/^\/api\/v1\/chat-link\/requests\/([^/?]+)(?:\/(pdf|outcome))?$/);
+    const r = one && requests.find((x) => x.id === one[1]);
+    if (one && !r) return reply(404, { success: false, message: 'Quote request not found' });
+    if (req.method === 'GET' && one && !one[2]) return reply(200, view(r!));
+    if (req.method === 'POST' && one?.[2] === 'pdf') {
+      if (r!.revision < 0) return reply(409, { success: false, message: 'No quotation has been sent for this request yet' });
+      return reply(200, { url: `${base}/api/v1/chat-files/pdf-ticket`, fileName: `Quotation-${r!.requestNo}-R${r!.revision}.pdf`, expiresAt: new Date().toISOString() });
+    }
+    if (req.method === 'POST' && one?.[2] === 'outcome') {
+      const b = JSON.parse(raw.toString()) as { status: string; by: string };
+      if (b.status !== 'CANCELLED' && r!.status !== 'QUOTED') return reply(409, { success: false, message: 'Won or lost can be marked once the quotation is sent' });
+      r!.status = b.status;
+      return reply(200, view(r!));
+    }
     reply(404, { success: false, message: 'not found' });
   });
   return {
     server,
     calls,
+    requests,
+    uploads,
+    set base(v: string) {
+      base = v;
+    },
     get link() {
       return link;
+    },
+    /** The engineer pressed Send to chat: the outbox delivers a QUOTE event (signed) */
+    async sendQuotation(requestId: string, eventId: string = crypto.randomUUID()) {
+      const r = requests.find((x) => x.id === requestId)!;
+      r.status = 'QUOTED';
+      r.revision += 1;
+      const url = new URL(`${link!.peerUrl}/v1/integrations/mes/events`);
+      const body = JSON.stringify({ events: [{ id: eventId, kind: 'QUOTE', requestId, requestNo: r.requestNo, requestedBy: r.requestedBy, status: 'QUOTED', payload: { revision: r.revision } }] });
+      const res = await fetch(url, { method: 'POST', headers: { ...signedHeaders(link!.id, link!.key!, 'POST', url.pathname, body), 'content-type': 'application/json' }, body });
+      return res.status;
     },
     /** Admin → CellMate → Show QR code */
     qr(base: string) {
@@ -113,6 +182,7 @@ before(async () => {
   mes = fakeMes();
   await new Promise<void>((r) => mes.server.listen(0, '127.0.0.1', r));
   mesUrl = `http://127.0.0.1:${(mes.server.address() as AddressInfo).port}`;
+  mes.base = mesUrl;
 });
 after(async () => {
   clients.forEach((c) => c.dispose());
@@ -193,4 +263,111 @@ test('admin connects the CNC MES by QR code: same 6 digits on both sides, signed
   assert.equal(mes.link!.status, 'REVOKED');
   assert.equal((await api<{ status: string }>(boss, 'GET', '/v1/admin/mes')).status, 'NONE');
   assert.ok(!(await srv.meta('mes_link')));
+});
+
+async function waitFor(fn: () => boolean, what: string, ms = 5000) {
+  const end = Date.now() + ms;
+  while (!fn()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+/** An ApiError with this status (and message) */
+const is = (status: number, text?: RegExp) => (e: unknown) => (e as { status?: number }).status === status && (!text || text.test((e as Error).message));
+
+test('quotations: only with the right and a connection; the request goes to the MES, files straight from the device, the quotation comes back', async () => {
+  const boss = clients.find((c) => c.account?.username === 'boss')!;
+  const emp = clients.find((c) => c.account?.username === 'emp')!;
+  const other = await newClient('other');
+
+  // Not connected yet (the test above disconnected): everyone sees it switched off
+  assert.deepEqual(await emp.getQuoteAccess(), { connected: false, allowed: false, mesCompanyName: null });
+  const input = { externalId: 'req-0001-abcd', customerName: 'Globex Pumps', partName: 'Pump shaft', partNo: 'PS-120', material: 'EN8', quantities: [100, 500], neededBy: '2027-01-15', notes: 'Hardened', files: [{ kind: 'DRAWING' as const, fileName: 'shaft.pdf', sizeBytes: 11 }] };
+  await assert.rejects(emp.createQuote(input), is(403));
+
+  // Connect, and the admin gives emp the Quotations right (nobody has it by default)
+  const qr = mes.qr(mesUrl);
+  const s = await api<{ confirmCode: string }>(boss, 'POST', '/v1/admin/mes', { code: qr });
+  mes.confirm(s.confirmCode);
+  await api(boss, 'GET', '/v1/admin/mes');
+  assert.deepEqual(await emp.getQuoteAccess(), { connected: true, allowed: false, mesCompanyName: 'Acme Machining' });
+  await assert.rejects(emp.createQuote(input), is(403, /You do not have the Quotations right/));
+  await api(boss, 'PUT', '/v1/rights', { feature: 'quotations', scope: 'user', target: 'emp', allow: true });
+  assert.equal((await emp.getQuoteAccess()).allowed, true);
+  assert.equal((await boss.getQuoteAccess()).allowed, true, 'admins may always');
+
+  // Bad input is stopped here already
+  await assert.rejects(emp.createQuote({ ...input, quantities: [] }), is(400, /Give 1 to 6 quantities/));
+  await assert.rejects(emp.createQuote({ ...input, files: [{ kind: 'MODEL', fileName: 'virus.exe', sizeBytes: 5 }] }), is(400, /virus.exe: this kind of file is not accepted/));
+
+  // Send: the MES gets the request with who sent it (the server says who, the app cannot)
+  const sent = await emp.createQuote({ ...input, requestedBy: 'boss' } as typeof input);
+  assert.equal(sent.request.requestNo, 'CQ-26-00001');
+  assert.equal(mes.requests[0]!.requestedBy, 'emp');
+  assert.equal(sent.uploads.length, 1);
+  // The file goes straight to the MES with its ticket — the chat server never sees it
+  await emp.uploadQuoteFile(sent.uploads[0]!, new TextEncoder().encode('%PDF-drawng'));
+  assert.equal([...mes.uploads.values()][0]!.got?.toString(), '%PDF-drawng');
+  await assert.rejects(emp.uploadQuoteFile(sent.uploads[0]!, new TextEncoder().encode('again')), is(409, /This file has already been sent/));
+  assert.ok(!mes.calls.some((c) => c.includes('chat-files') && c.endsWith(' acme')), 'uploads carry no company header');
+  // Sending the same request again gives the same request (no duplicate)
+  await emp.createQuote(input);
+  assert.equal(mes.requests.length, 1);
+
+  // Lists: my own; an admin may see everyone's; someone else's request does not exist for others
+  assert.equal((await emp.listQuotes()).rows.length, 1);
+  assert.equal((await boss.listQuotes()).rows.length, 0);
+  assert.equal((await boss.listQuotes(1, true)).rows.length, 1);
+  await api(boss, 'PUT', '/v1/rights', { feature: 'quotations', scope: 'user', target: 'other', allow: true });
+  await assert.rejects(other.getQuote(input.externalId), is(404));
+  assert.equal((await other.listQuotes(1, true)).rows.length, 0, 'not an admin: "all" shows only their own');
+  assert.equal((await boss.getQuote(input.externalId)).requestNo, 'CQ-26-00001');
+
+  // No quotation yet: no PDF, and it cannot be marked won
+  await assert.rejects(emp.quotePdfLink(input.externalId), is(409, /No quotation/));
+  await assert.rejects(emp.setQuoteOutcome(input.externalId, 'WON'), is(409));
+
+  // The MES sends the quotation: emp's app is told to reload (refresh frame), each event only once
+  emp.connect();
+  await waitFor(() => emp.status === 'online', 'emp online');
+  let reloads = 0;
+  emp.on('quotes', () => reloads++);
+  assert.equal(await mes.sendQuotation(input.externalId, 'event-1'), 200);
+  await waitFor(() => reloads === 1, 'quotes refresh');
+  // The MES retries an event it is not sure arrived: the same event id is not announced twice
+  assert.equal(await mes.sendQuotation(input.externalId, 'event-1'), 200);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(reloads, 1);
+  // An event for someone of another company is ignored
+  mes.requests.push({ ...mes.requests[0]!, id: 'req-other-co', requestedBy: 'x-globex' });
+  assert.equal(await mes.sendQuotation('req-other-co', 'event-2'), 200);
+  const pdf = await emp.quotePdfLink(input.externalId);
+  assert.match(pdf.url, /\/api\/v1\/chat-files\//);
+  assert.equal(pdf.fileName, 'Quotation-CQ-26-00001-R1.pdf');
+  // The PDF itself: straight from the MES (phones, desktop), or through this server (the browser app)
+  assert.equal(new TextDecoder().decode((await emp.quotePdf(input.externalId)).data), '%PDF-1.4 fake quotation');
+  assert.equal(new TextDecoder().decode((await emp.quotePdf(input.externalId, undefined, true)).data), '%PDF-1.4 fake quotation');
+
+  // Browser app upload through this server: streamed to the MES file link, nothing kept here
+  const viaWeb = await emp.createQuote({ ...input, externalId: 'req-web-1' });
+  await emp.uploadQuoteFile(viaWeb.uploads[0]!, new TextEncoder().encode('%PDF-web-1'), true);
+  assert.equal([...mes.uploads.values()].find((u) => u.requestId === 'req-web-1')!.got?.toString(), '%PDF-web-1');
+  // ...but only to this company's MES file links: no open relay to other addresses
+  for (const to of ['http://evil.example/api/v1/chat-files/x', `${viaWeb.uploads[0]!.url.replace(/chat-files\/.*/, '')}chat-link/requests`, `${viaWeb.uploads[0]!.url}/../../chat-link/status`]) {
+    await assert.rejects(api(emp, 'GET', `/v1/quotes/relay?to=${encodeURIComponent(to)}`), /400 .*Not a file link of your CNC MES/);
+  }
+  // ...and only with the Quotations right
+  const stranger = await newClient('stranger');
+  await assert.rejects(api(stranger, 'GET', `/v1/quotes/relay?to=${encodeURIComponent(viaWeb.uploads[0]!.url)}`), /403/);
+
+  // Won, from the chat
+  assert.equal((await emp.setQuoteOutcome(input.externalId, 'WON')).status, 'WON');
+  const log = await boss.getAuditLog();
+  assert.ok(log.some((e) => e.action === 'quote.requested' && e.detail.includes('CQ-26-00001')));
+  assert.ok(log.some((e) => e.action === 'quote.outcome' && e.detail.includes('won')));
+
+  // Rights taken away: nothing more
+  await api(boss, 'PUT', '/v1/rights', { feature: 'quotations', scope: 'user', target: 'emp', allow: false });
+  await assert.rejects(emp.listQuotes(), is(403));
 });

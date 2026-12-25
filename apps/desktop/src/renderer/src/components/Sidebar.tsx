@@ -1,6 +1,6 @@
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { PinInput } from './PinInput';
-import { Archive, ArchiveRestore, BellOff, LockOpen, PenLine, ChevronLeft, Phone, Pin, PinOff, Ban, Bell, CircleDashed, EllipsisVertical, Headset, Lock, Megaphone, MessageSquareText, RadioTower, ListPlus, ListX, Pencil, Plus, ShoppingBag, Star, StarOff, Eraser, Trash2, UsersRound, X, MessageSquarePlus, Search, Settings as SettingsIcon, ShieldCheck, type LucideIcon } from 'lucide-react';
+import { Archive, ArchiveRestore, BellOff, LockOpen, PenLine, ChevronLeft, Phone, Pin, PinOff, Ban, Bell, CircleDashed, EllipsisVertical, Headset, Lock, Megaphone, MessageSquareText, RadioTower, ListPlus, ListX, Pencil, Plus, ShoppingBag, FileText, Star, StarOff, Eraser, Trash2, UsersRound, X, MessageSquarePlus, Search, Settings as SettingsIcon, ShieldCheck, type LucideIcon } from 'lucide-react';
 import { MessengerClient, isGroupKey, type ChatList } from '@meetme/core';
 import { appLock, client, useClient, useLock } from '../messenger';
 import { Broadcast } from './Broadcast';
@@ -19,8 +19,9 @@ import { Directory } from './Directory';
 import { HelpDeskModal } from './AdminRights';
 import { CallsPanel } from './CallsPanel';
 import { ChannelsPanel } from './Channels';
+import { QuotationsPanel } from './Quotations';
 
-type Page = 'status' | 'calls' | 'channels' | 'notices' | 'help' | 'starred' | 'catalog' | 'admin';
+type Page = 'status' | 'calls' | 'channels' | 'notices' | 'help' | 'starred' | 'catalog' | 'quotes' | 'admin';
 
 export function Sidebar({ onSettings, onError }: { onSettings: () => void; onError: (m: string) => void }) {
   const c = useClient();
@@ -113,6 +114,16 @@ export function Sidebar({ onSettings, onError }: { onSettings: () => void; onErr
 
   const unreadChats = c.chatKeys().filter((k) => c.getUnread(k) > 0 && !c.isArchived(k)).length;
   const me = c.account!.username;
+  // Quotations: shown when the company's CNC MES is connected and I have the right (asked again when back online)
+  const [quotes, setQuotes] = useState<{ on: boolean; mes: string | null; news: boolean }>({ on: false, mes: null, news: false });
+  useEffect(() => {
+    if (offline) return;
+    client
+      .getQuoteAccess()
+      .then((a) => setQuotes((q) => ({ ...q, on: a.connected && a.allowed, mes: a.mesCompanyName })))
+      .catch(() => setQuotes((q) => ({ ...q, on: false })));
+  }, [offline, c.isAdmin]);
+  useEffect(() => client.on('quotes', () => setQuotes((q) => ({ ...q, news: true }))), []);
   /** Navigation like WhatsApp: a rail of icons on the left (computers), a bar at the bottom (phones). */
   const nav: { page: Page | null; icon: LucideIcon; label: string; badge?: number; dot?: boolean; phone?: boolean; off?: boolean }[] = [
     { page: null, icon: MessageSquareText, label: 'Chats', badge: unreadChats, phone: true },
@@ -123,10 +134,12 @@ export function Sidebar({ onSettings, onError }: { onSettings: () => void; onErr
     { page: 'help', icon: Headset, label: 'Help desk', off: offline },
     { page: 'starred', icon: Star, label: 'Starred' },
     { page: 'catalog', icon: ShoppingBag, label: 'My catalog' },
+    ...(quotes.on ? [{ page: 'quotes' as const, icon: FileText, label: 'Quotations', dot: quotes.news, off: offline }] : []),
   ];
   const go = (page: Page | null) => {
     setPanel(page);
     setMore(false);
+    if (page === 'quotes') setQuotes((q) => ({ ...q, news: false }));
   };
 
   return (
@@ -211,6 +224,11 @@ export function Sidebar({ onSettings, onError }: { onSettings: () => void; onErr
                 <button role="menuitem" className="phone-only" onClick={() => go('catalog')}>
                   <ShoppingBag size={17} /> My catalog
                 </button>
+                {quotes.on && (
+                  <button role="menuitem" className="phone-only" disabled={offline} onClick={() => go('quotes')}>
+                    <FileText size={17} /> Quotations
+                  </button>
+                )}
                 {lock.enabled && (
                   <button role="menuitem" onClick={() => pick(() => appLock.lock())}>
                     <Lock size={17} /> Lock now
@@ -244,6 +262,7 @@ export function Sidebar({ onSettings, onError }: { onSettings: () => void; onErr
         {panel === 'calls' && <CallsPanel onClose={() => setPanel(null)} onError={onError} />}
         {panel === 'channels' && <ChannelsPanel onClose={() => setPanel(null)} onToast={onError} />}
         {panel === 'catalog' && <CatalogPanel onClose={() => setPanel(null)} onToast={onError} />}
+        {panel === 'quotes' && <QuotationsPanel onClose={() => setPanel(null)} onToast={onError} mesName={quotes.mes} />}
       </div>
 
       {c.backupNeedsPassword && <BackupPrompt onError={onError} />}

@@ -309,7 +309,7 @@ function Card({
  * Android: bundled offline pdf.js page (assets/pdfviewer.html), PDF bytes sent in by postMessage.
  * iOS: WKWebView renders the PDF natively straight from memory.
  */
-function PdfView({ b64 }: { b64: string }) {
+export function PdfView({ b64 }: { b64: string }) {
   // WebView<P = undefined> makes all props `never` when P is inferred from the ref, so pin P to {}.
   const ref = useRef<WebView<{}>>(null);
   const [error, setError] = useState<string | null>(null);

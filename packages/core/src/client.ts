@@ -42,6 +42,11 @@ import {
   type AttachmentPointer,
   type AuditEntry,
   type MesLinkView,
+  type NewQuoteRequest,
+  type QuoteAccess,
+  type QuoteList,
+  type QuoteUploadTicket,
+  type QuoteView,
   type ClientFrame,
   DEFAULT_RIGHTS,
   type Feature,
@@ -606,6 +611,8 @@ type Events = {
   groupCallSignal: [string, GroupCallSignal];
   identityChanged: [string];
   error: [string];
+  /** A quote request changed in the CNC MES (status, quotation sent): reload the Quotations screen */
+  quotes: [];
 };
 
 export interface ClientOptions {
@@ -1391,6 +1398,92 @@ export class MessengerClient extends Emitter<Events> {
     await this.http('DELETE', '/v1/admin/mes');
   }
 
+  // ---- Quotations (quote requests to the company's CNC MES) ----
+
+  /** Whether the Quotations entry shows: the MES is connected and I have the Quotations right */
+  getQuoteAccess(): Promise<QuoteAccess> {
+    return this.http<QuoteAccess>('GET', '/v1/quotes/access');
+  }
+
+  /** My requests, newest first (`all`: everyone's — admins only) */
+  listQuotes(page = 1, all = false): Promise<QuoteList> {
+    return this.http<QuoteList>('GET', `/v1/quotes?page=${page}${all ? '&all=1' : ''}`);
+  }
+
+  getQuote(id: string): Promise<QuoteView> {
+    return this.http<QuoteView>('GET', `/v1/quotes/${encodeURIComponent(id)}`);
+  }
+
+  /** Sends the request; then upload each file with its ticket (uploadQuoteFile). The same id twice = the same request. */
+  createQuote(input: NewQuoteRequest): Promise<{ request: QuoteView; uploads: QuoteUploadTicket[] }> {
+    return this.http('POST', '/v1/quotes', input);
+  }
+
+  /** New tickets for the files that have not arrived (tickets last a few minutes) */
+  async quoteUploadTickets(id: string): Promise<QuoteUploadTicket[]> {
+    return (await this.http<{ uploads: QuoteUploadTicket[] }>('POST', `/v1/quotes/${encodeURIComponent(id)}/uploads`, {})).uploads;
+  }
+
+  /**
+   * One file, straight from this device to the MES (the chat server never sees it). `data` is the file's bytes
+   * (Blob, ArrayBuffer or Uint8Array). `viaServer`: the browser app, which may only talk to its own server, sends it
+   * through the chat server (streamed, not stored). Throws ApiError with the MES's message on failure.
+   */
+  async uploadQuoteFile(ticket: QuoteUploadTicket, data: Blob | ArrayBuffer | Uint8Array, viaServer = false): Promise<void> {
+    const res = viaServer
+      ? await this.fetchImpl(this.quoteRelayUrl(ticket.url), { method: 'PUT', headers: { 'content-type': 'application/octet-stream', ...this.basicAuthHeader() }, body: data as RequestInit['body'] })
+      : await this.fetchImpl(ticket.url, { method: 'PUT', headers: { 'content-type': 'application/octet-stream' }, body: data as RequestInit['body'] });
+    if (!res.ok) {
+      const text = await res.text();
+      let message = text || res.statusText;
+      try {
+        message = (JSON.parse(text) as { message?: string }).message || message;
+      } catch {
+        /* plain text */
+      }
+      throw new ApiError(res.status, message);
+    }
+  }
+
+  /** A link (a few minutes) to the quotation PDF, straight from the MES */
+  quotePdfLink(id: string, revision?: number): Promise<{ url: string; fileName: string; expiresAt: string }> {
+    return this.http('POST', `/v1/quotes/${encodeURIComponent(id)}/pdf`, revision === undefined ? {} : { revision });
+  }
+
+  /** The quotation PDF's bytes (`viaServer`: through the chat server, for the browser app) */
+  async quotePdf(id: string, revision?: number, viaServer = false): Promise<{ data: Uint8Array; fileName: string }> {
+    const link = await this.quotePdfLink(id, revision);
+    const res = viaServer
+      ? await this.fetchImpl(this.quoteRelayUrl(link.url), { headers: this.basicAuthHeader() })
+      : await this.fetchImpl(link.url);
+    if (!res.ok) {
+      const text = await res.text();
+      let message = text || res.statusText;
+      try {
+        message = (JSON.parse(text) as { message?: string }).message || message;
+      } catch {
+        /* plain text */
+      }
+      throw new ApiError(res.status, message);
+    }
+    return { data: new Uint8Array(await res.arrayBuffer()), fileName: link.fileName };
+  }
+
+  private quoteRelayUrl(to: string) {
+    return `${this.account!.serverUrl}/v1/quotes/relay?to=${encodeURIComponent(to)}`;
+  }
+
+  private basicAuthHeader(): Record<string, string> {
+    const a = this.account;
+    if (!a) throw new Error('not registered');
+    return { authorization: 'Basic ' + toBase64(utf8(`${a.username}:${a.password}`)) };
+  }
+
+  /** The quotation was won / lost, or the request is withdrawn */
+  setQuoteOutcome(id: string, status: 'WON' | 'LOST' | 'CANCELLED'): Promise<QuoteView> {
+    return this.http<QuoteView>('POST', `/v1/quotes/${encodeURIComponent(id)}/outcome`, { status });
+  }
+
   async getAuditLog(limit = 200): Promise<AuditEntry[]> {
     return (await this.http<{ entries: AuditEntry[] }>('GET', `/v1/admin/audit?limit=${limit}`)).entries;
   }
@@ -1630,6 +1723,10 @@ export class MessengerClient extends Emitter<Events> {
         void this.refreshPresence();
         break;
       case 'refresh':
+        if (f.what === 'quotes') {
+          this.emit('quotes');
+          break;
+        }
         if (f.what === 'groups') await this.loadGroups().catch((e) => console.warn('groups unavailable', e));
         // Group changes can change my rights inside those groups too.
         await this.loadMe();

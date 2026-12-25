@@ -33,6 +33,7 @@ import { NewNoticeScreen, NoticePopup, NoticesScreen } from './screens/NoticesSc
 import { MediaScreen } from './screens/MediaScreen';
 import { StatusComposeScreen, StatusScreen, StatusViewerScreen } from './screens/StatusScreen';
 import { CatalogScreen, StarredScreen } from './screens/ChatExtras';
+import { QuotationsScreen } from './screens/QuotationsScreen';
 import { HelpDeskScreen } from './screens/HelpDesk';
 import { CallsScreen } from './screens/CallsScreen';
 import { ChannelsScreen } from './screens/ChannelsScreen';
@@ -50,6 +51,7 @@ export type Route =
   | { name: 'admin' }
   | { name: 'starred' }
   | { name: 'catalog' }
+  | { name: 'quotes' }
   | { name: 'status' }
   | { name: 'status-new'; mode: 'text' | 'photo' }
   | { name: 'status-view'; user: string; start: number }
@@ -242,6 +244,8 @@ export default function App() {
     screen = <StarredScreen navigate={setRoute} />;
   } else if (route.name === 'catalog') {
     screen = <CatalogScreen onClose={() => setRoute({ name: 'list' })} onToast={setToast} />;
+  } else if (route.name === 'quotes') {
+    screen = <QuotationsScreen navigate={setRoute} onToast={setToast} />;
   } else if (route.name === 'status') {
     screen = <StatusScreen navigate={setRoute} onToast={setToast} />;
   } else if (route.name === 'status-new') {

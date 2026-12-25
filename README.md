@@ -192,6 +192,25 @@ stored sealed with AES-256-GCM under `SECRETS_KEY` (server environment only). Th
 addresses with a public host name. Code: `apps/server/src/mesLink.ts` and `mes.ts`; the MES has the same
 cryptography, and both test suites check the same fixed vectors (`test/mes-link.test.ts`).
 
+### Quotations
+
+People with the **Quotations** right (Admin → Rights, off by default; admins always; each quotation is billed) see
+**Quotations** in the menu (phone: chat list ⋮; computer: the left rail) once the MES is connected. **New quote**:
+customer, part, part no., material, 1–6 quantities, needed by, notes, 2D drawing and/or 3D model (up to 6 files,
+50 MB each). The shop prices it in the MES and the quotation PDF comes back to the same screen (*Being priced* →
+*Quotation ready*, price per quantity); the requester opens it and marks **Won** / **Lost**, or **Withdraw**s it
+before it is quoted. Admins can tick **Everyone** to see all requests.
+
+- The MES keeps the requests; this server stores nothing about them. It checks the right, says who sent the request
+  (the app cannot), and passes signed calls (`/v1/quotes*` → MES `/api/v1/chat-link/requests*`).
+- Files go from the phone / desktop app **straight to the MES** with a 5-minute, one-use ticket. The browser app may
+  only talk to this server, so its files pass through `PUT/GET /v1/quotes/relay`: streamed, never stored, and only to
+  this company's MES `chat-files` address.
+- The MES tells this server when a quotation is ready (signed `POST /v1/integrations/mes/events`, retried until it
+  arrives, each event once); only the requester's apps are told to reload, with a content-free push when offline.
+- Quote requests are not end-to-end encrypted like chats (the shop has to read the drawing); they travel over HTTPS,
+  and the screens say so.
+
 ## Admin announcements
 
 Start the server with one or more admin usernames:
