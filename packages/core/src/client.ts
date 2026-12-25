@@ -1484,6 +1484,14 @@ export class MessengerClient extends Emitter<Events> {
     return this.http<QuoteView>('POST', `/v1/quotes/${encodeURIComponent(id)}/outcome`, { status });
   }
 
+  /**
+   * Answers the shop's question (or adds a note) on my request. `messageId`: give the same id to send the same message
+   * again after a failure (the MES keeps it once); a new id is made when left out. Returns the request as it is now.
+   */
+  replyToQuote(id: string, body: string, messageId: string = newId()): Promise<QuoteView> {
+    return this.http<QuoteView>('POST', `/v1/quotes/${encodeURIComponent(id)}/messages`, { id: messageId, body });
+  }
+
   async getAuditLog(limit = 200): Promise<AuditEntry[]> {
     return (await this.http<{ entries: AuditEntry[] }>('GET', `/v1/admin/audit?limit=${limit}`)).entries;
   }

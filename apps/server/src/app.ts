@@ -96,6 +96,7 @@ import {
   type PushTokenRequest,
   QUOTE_MAX_FILES,
   QUOTE_MAX_FILE_BYTES,
+  QUOTE_MESSAGE_MAX,
   quoteFileAllowed,
   type NewQuoteRequest,
   type QuoteAccess,
@@ -431,6 +432,16 @@ function checkQuoteRequest(raw: unknown): NewQuoteRequest {
     notes: text('notes', 4000, false),
     files: checked,
   };
+}
+
+/** An answer to the shop's question on a quote request: the app's message id (a resend is the same message) and the text. */
+function checkQuoteReply(raw: unknown): { id: string; body: string } {
+  const b = (raw ?? {}) as { id?: unknown; body?: unknown };
+  if (typeof b.id !== 'string' || !/^[A-Za-z0-9_-]{8,100}$/.test(b.id)) throw new HttpError(400, 'bad message id');
+  const body = typeof b.body === 'string' ? b.body.trim() : '';
+  if (!body) throw new HttpError(400, 'Write the answer first');
+  if (body.length > QUOTE_MESSAGE_MAX) throw new HttpError(400, `An answer may be ${QUOTE_MESSAGE_MAX} characters at most`);
+  return { id: b.id, body };
 }
 
 /** The owner's pending password reset (meta 'owner_reset'): code hash, made / valid until, wrong tries. */
@@ -1176,6 +1187,8 @@ export function createMeetMeServer(
   const uploadLimit = new RateLimiter(120, 3600_000);
   // Quote requests to the CNC MES: each costs the company money, so a slip of the finger can't send a flood
   const quoteLimit = new RateLimiter(30, 3600_000);
+  // Answers to the shop's questions: the same ceiling, counted apart (answering never blocks sending a request)
+  const quoteReplyLimit = new RateLimiter(30, 3600_000);
   /** MES event ids already handled (the MES retries until it hears back) */
   const seenMesEvents = new Map<string, number>();
   const reportLimit = new RateLimiter(20, 3600_000);
@@ -1317,8 +1330,9 @@ export function createMeetMeServer(
         await audit('', 'mes.disconnected', co || 'server', 'the CNC MES ended the connection');
         return send(200, { ok: true });
       }
-      // Quote requests changed in the MES (status, quotation sent): tell the requester's apps to reload, and wake them
-      // with a content-free push when a quotation arrived. Only people of this link's company; each event once.
+      // Quote requests changed in the MES (status, a question from the shop, quotation sent): tell the requester's apps
+      // to reload, and wake them with a content-free push when a question or a quotation arrived. Only people of this
+      // link's company; each event once.
       if (path === '/v1/integrations/mes/events') {
         let events: unknown[] = [];
         try {
@@ -1335,7 +1349,7 @@ export function createMeetMeServer(
           if (seenMesEvents.has(e.id)) continue;
           seenMesEvents.set(e.id, Date.now());
           reload.add(e.requestedBy);
-          if (e.kind === 'QUOTE') wake.add(e.requestedBy);
+          if (e.kind === 'QUOTE' || e.kind === 'MESSAGE') wake.add(e.requestedBy);
         }
         if (seenMesEvents.size > 5000) for (const k of [...seenMesEvents.keys()].slice(0, seenMesEvents.size - 5000)) seenMesEvents.delete(k);
         if (reload.size) await notify([...reload], 'quotes');
@@ -2299,7 +2313,7 @@ export function createMeetMeServer(
           await audit(me, 'quote.requested', co || 'server', `${out.request.requestNo}: ${input.partName} for ${input.customerName}`);
           return send(201, out);
         }
-        if ((m = path.match(/^\/v1\/quotes\/([A-Za-z0-9_-]{8,100})(?:\/(uploads|pdf|outcome))?$/))) {
+        if ((m = path.match(/^\/v1\/quotes\/([A-Za-z0-9_-]{8,100})(?:\/(uploads|pdf|outcome|messages))?$/))) {
           const id = m[1]!;
           const action = m[2];
           const r = await mes.call<QuoteView>(co, 'GET', `/chat-link/requests/${id}`);
@@ -2320,6 +2334,17 @@ export function createMeetMeServer(
             if (b.status !== 'WON' && b.status !== 'LOST' && b.status !== 'CANCELLED') throw new HttpError(400, 'status must be WON, LOST or CANCELLED');
             const out = await mes.call<QuoteView>(co, 'POST', `/chat-link/requests/${id}/outcome`, { status: b.status, by: me });
             await audit(me, 'quote.outcome', co || 'server', `${r.requestNo}: ${String(b.status).toLowerCase()}`);
+            await notify([...new Set([r.requestedBy, me])], 'quotes');
+            return send(200, out);
+          }
+          // An answer to the shop's question (or a note): this server says who wrote it, the app cannot
+          if (method === 'POST' && action === 'messages') {
+            if (!quoteReplyLimit.allow(me)) throw new HttpError(429, 'Too many answers in an hour. Wait a little.');
+            const reply = checkQuoteReply(await readJson(req, 32 * 1024));
+            const out = await mes.call<QuoteView>(co, 'POST', `/chat-link/requests/${id}/messages`, {
+              externalId: reply.id, body: reply.body, by: me, byName: user.display_name || shortId(me),
+            });
+            await audit(me, 'quote.reply', co || 'server', `${r.requestNo}: answered the shop (${reply.body.length} characters)`);
             await notify([...new Set([r.requestedBy, me])], 'quotes');
             return send(200, out);
           }

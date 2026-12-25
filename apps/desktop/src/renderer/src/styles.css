@@ -4648,4 +4648,17 @@ button.media-thumb.video { position: relative; display: flex; align-items: cente
 .quote-price { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border-radius: 8px; background: var(--ok-soft); font-size: 13.5px; }
 .quote-price b { font-size: 16px; }
 .quote-actions { flex-wrap: wrap; }
+/* The shop's questions (left) and the answers (right); the question the shop waits on stands out */
+.quote-thread { display: flex; flex-direction: column; gap: 6px; }
+.quote-msg { max-width: 88%; padding: 7px 10px; border-radius: 8px; font-size: 13.5px; }
+.quote-msg.shop { align-self: flex-start; background: var(--hover); }
+.quote-msg.mine { align-self: flex-end; background: var(--accent-soft); }
+.quote-msg.waiting { background: var(--warn-soft); border-left: 3px solid var(--warn); }
+.quote-msg-head { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-bottom: 2px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.quote-msg.waiting .quote-msg-head { color: var(--warn); }
+.quote-msg-time { font-weight: 400; color: var(--faint); }
+.quote-msg-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.quote-reply { display: flex; gap: 8px; align-items: flex-end; }
+.quote-reply textarea { flex: 1; min-height: 40px; resize: vertical; }
+.quote-reply button { white-space: nowrap; }
 .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }

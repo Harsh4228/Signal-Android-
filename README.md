@@ -208,6 +208,12 @@ before it is quoted. Admins can tick **Everyone** to see all requests.
   this company's MES `chat-files` address.
 - The MES tells this server when a quotation is ready (signed `POST /v1/integrations/mes/events`, retried until it
   arrives, each event once); only the requester's apps are told to reload, with a content-free push when offline.
+- **Ask in chat**: when the shop needs something (a finish, a tolerance) it asks from the MES; the card shows *The
+  shop has a question* with the question highlighted and a reply box. **Send** goes `POST /v1/quotes/:id/messages`
+  (the requester, or an admin; Quotations right; 1–4000 characters; 30 an hour) → MES
+  `/api/v1/chat-link/requests/:id/messages`, with *who* answered set by this server. The app gives each answer its
+  own id, so a resend after a failure is kept once; the answer puts the request back to where it was. A `MESSAGE`
+  event reloads the requester's apps (push when offline). Audit: `quote.reply` (without the text).
 - Quote requests are not end-to-end encrypted like chats (the shop has to read the drawing); they travel over HTTPS,
   and the screens say so.
 

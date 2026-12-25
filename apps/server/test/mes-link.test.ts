@@ -36,7 +36,8 @@ test('pasted codes and MES addresses are checked', () => {
 interface FakeLink { id: string; status: string; secretHash: string; priv: string; pub: string; key?: Buffer; peerUrl?: string; code?: string }
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 
-interface FakeRequest { id: string; requestNo: string; status: string; requestedBy: string; requestedByName: string; partName: string; customerName: string; revision: number; body: Record<string, unknown> }
+interface FakeMessage { id: string; externalId: string; direction: 'SHOP' | 'CHAT'; author: string | null; body: string; createdAt: string }
+interface FakeRequest { id: string; requestNo: string; status: string; requestedBy: string; requestedByName: string; partName: string; customerName: string; revision: number; body: Record<string, unknown>; messages?: FakeMessage[]; statusBeforeQuestion?: string | null }
 
 function fakeMes() {
   let link: FakeLink | null = null;
@@ -44,8 +45,10 @@ function fakeMes() {
   const calls: string[] = [];
   const requests: FakeRequest[] = [];
   const uploads = new Map<string, { requestId: string; fileName: string; size: number; got?: Buffer }>();
+  /** What the MES received on its messages route (to check who CellMate says wrote it) */
+  const replies: { externalId: string; body: string; by: string; byName: string | null }[] = [];
   let base = '';
-  const view = (r: FakeRequest) => ({ ...r.body, id: r.id, requestNo: r.requestNo, status: r.status, requestedBy: r.requestedBy, requestedByName: r.requestedByName, revision: r.revision, revisions: [], files: [], waitingFiles: [] });
+  const view = (r: FakeRequest) => ({ ...r.body, id: r.id, requestNo: r.requestNo, status: r.status, requestedBy: r.requestedBy, requestedByName: r.requestedByName, revision: r.revision, revisions: [], files: [], waitingFiles: [], messages: (r.messages ?? []).map(({ externalId: _x, ...m }) => m) });
   const server = http.createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
@@ -112,13 +115,28 @@ function fakeMes() {
       const rows = requests.filter((r) => !q.get('requestedBy') || r.requestedBy === q.get('requestedBy')).map(view);
       return reply(200, { rows, total: rows.length, page: Number(q.get('page')), pageSize: 30 });
     }
-    const one = path.match(/^\/api\/v1\/chat-link\/requests\/([^/?]+)(?:\/(pdf|outcome))?$/);
+    const one = path.match(/^\/api\/v1\/chat-link\/requests\/([^/?]+)(?:\/(pdf|outcome|messages))?$/);
     const r = one && requests.find((x) => x.id === one[1]);
     if (one && !r) return reply(404, { success: false, message: 'Quote request not found' });
     if (req.method === 'GET' && one && !one[2]) return reply(200, view(r!));
     if (req.method === 'POST' && one?.[2] === 'pdf') {
       if (r!.revision < 0) return reply(409, { success: false, message: 'No quotation has been sent for this request yet' });
       return reply(200, { url: `${base}/api/v1/chat-files/pdf-ticket`, fileName: `Quotation-${r!.requestNo}-R${r!.revision}.pdf`, expiresAt: new Date().toISOString() });
+    }
+    // The requester's answer (same rules as modules/chatQuotes/messages.ts): once per message id; a waiting request goes back
+    if (req.method === 'POST' && one?.[2] === 'messages') {
+      const b = JSON.parse(raw.toString()) as { externalId: string; body: string; by: string; byName: string | null };
+      replies.push(b);
+      r!.messages ??= [];
+      if (!r!.messages.some((m) => m.externalId === b.externalId)) {
+        if (['WON', 'LOST', 'CANCELLED'].includes(r!.status)) return reply(409, { success: false, message: 'This request is closed' });
+        r!.messages.push({ id: `m${r!.messages.length + 1}`, externalId: b.externalId, direction: 'CHAT', author: b.byName || b.by, body: b.body, createdAt: new Date().toISOString() });
+        if (r!.status === 'NEED_INFO') {
+          r!.status = r!.statusBeforeQuestion ?? 'IN_PROGRESS';
+          r!.statusBeforeQuestion = null;
+        }
+      }
+      return reply(200, view(r!));
     }
     if (req.method === 'POST' && one?.[2] === 'outcome') {
       const b = JSON.parse(raw.toString()) as { status: string; by: string };
@@ -133,6 +151,7 @@ function fakeMes() {
     calls,
     requests,
     uploads,
+    replies,
     set base(v: string) {
       base = v;
     },
@@ -147,6 +166,20 @@ function fakeMes() {
       const url = new URL(`${link!.peerUrl}/v1/integrations/mes/events`);
       const body = JSON.stringify({ events: [{ id: eventId, kind: 'QUOTE', requestId, requestNo: r.requestNo, requestedBy: r.requestedBy, status: 'QUOTED', payload: { revision: r.revision } }] });
       const res = await fetch(url, { method: 'POST', headers: { ...signedHeaders(link!.id, link!.key!, 'POST', url.pathname, body), 'content-type': 'application/json' }, body });
+      return res.status;
+    },
+    /** The engineer pressed Ask in chat: the request waits (NEED_INFO) and the outbox delivers a MESSAGE event (signed) */
+    async askQuestion(requestId: string, body: string, eventId: string = crypto.randomUUID()) {
+      const r = requests.find((x) => x.id === requestId)!;
+      r.messages ??= [];
+      if (!r.messages.some((m) => m.externalId === eventId)) {
+        r.messages.push({ id: `m${r.messages.length + 1}`, externalId: eventId, direction: 'SHOP', author: 'Ravi (estimator)', body, createdAt: new Date().toISOString() });
+        if (r.status !== 'NEED_INFO') r.statusBeforeQuestion = r.status;
+        r.status = 'NEED_INFO';
+      }
+      const url = new URL(`${link!.peerUrl}/v1/integrations/mes/events`);
+      const payload = JSON.stringify({ events: [{ id: eventId, kind: 'MESSAGE', requestId, requestNo: r.requestNo, requestedBy: r.requestedBy, status: r.status, payload: { messageId: r.messages.at(-1)!.id, body, author: 'Ravi (estimator)' } }] });
+      const res = await fetch(url, { method: 'POST', headers: { ...signedHeaders(link!.id, link!.key!, 'POST', url.pathname, payload), 'content-type': 'application/json' }, body: payload });
       return res.status;
     },
     /** Admin → CellMate → Show QR code */
@@ -370,4 +403,67 @@ test('quotations: only with the right and a connection; the request goes to the 
   // Rights taken away: nothing more
   await api(boss, 'PUT', '/v1/rights', { feature: 'quotations', scope: 'user', target: 'emp', allow: false });
   await assert.rejects(emp.listQuotes(), is(403));
+});
+
+test('ask in chat: the shop asks, the requester answers from the app; this server says who answered, a resend adds nothing', async () => {
+  const boss = clients.find((c) => c.account?.username === 'boss')!;
+  const emp = clients.find((c) => c.account?.username === 'emp')!;
+  const other = clients.find((c) => c.account?.username === 'other')!;
+  const stranger = clients.find((c) => c.account?.username === 'stranger')!;
+  await api(boss, 'PUT', '/v1/rights', { feature: 'quotations', scope: 'user', target: 'emp', allow: true });
+  const id = 'req-ask-0001';
+  const sent = await emp.createQuote({ externalId: id, customerName: 'Globex Pumps', partName: 'Bearing housing', quantities: [250], files: [] });
+  mes.requests.find((r) => r.id === id)!.status = 'IN_PROGRESS';
+
+  // The shop asks: the MES delivers a MESSAGE event and only the requester's apps are told to reload, once per event
+  await waitFor(() => emp.status === 'online', 'emp online');
+  let reloads = 0;
+  const off = emp.on('quotes', () => reloads++);
+  assert.equal(await mes.askQuestion(id, 'Which surface finish on the Ø52 bore?', 'event-q1'), 200);
+  await waitFor(() => reloads === 1, 'quotes refresh after the question');
+  assert.equal(await mes.askQuestion(id, 'Which surface finish on the Ø52 bore?', 'event-q1'), 200);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(reloads, 1, 'the same event is not announced twice');
+  const asked = await emp.getQuote(id);
+  assert.equal(asked.status, 'NEED_INFO');
+  assert.deepEqual(asked.messages.map((m) => [m.direction, m.author, m.body]), [['SHOP', 'Ravi (estimator)', 'Which surface finish on the Ø52 bore?']]);
+
+  // The answer reaches the MES with who wrote it: this server sets it, the app cannot claim to be someone else
+  const answered = await api<{ status: string; messages: { direction: string; body: string }[] }>(emp, 'POST', `/v1/quotes/${id}/messages`, { id: 'msg-0001-abcd', body: '  Ra 0.8, honed  ', by: 'boss', byName: 'The Boss' });
+  assert.equal(answered.status, 'IN_PROGRESS', 'back to where it was before the question');
+  assert.deepEqual(answered.messages.map((m) => m.direction), ['SHOP', 'CHAT']);
+  const got = mes.replies.at(-1)!;
+  assert.equal(got.by, 'emp');
+  assert.notEqual(got.byName, 'The Boss');
+  assert.equal(got.body, 'Ra 0.8, honed');
+  assert.equal(got.externalId, 'msg-0001-abcd');
+  await waitFor(() => reloads === 2, "the requester's other apps reload after the answer");
+
+  // Sent again after a lost connection (same message id): the same message, no duplicate
+  await emp.replyToQuote(id, 'Ra 0.8, honed', 'msg-0001-abcd');
+  assert.equal(mes.requests.find((r) => r.id === id)!.messages!.filter((m) => m.direction === 'CHAT').length, 1);
+  // A new note gets its own id
+  const noted = await emp.replyToQuote(id, 'Deburr all edges too');
+  assert.equal(noted.messages.length, 3);
+  assert.equal(noted.status, 'IN_PROGRESS', 'a note while nothing waits changes no status');
+
+  // Checked here already
+  await assert.rejects(emp.replyToQuote(id, '   '), is(400, /Write the answer first/));
+  await assert.rejects(emp.replyToQuote(id, 'x'.repeat(4001)), is(400, /4000 characters/));
+  await assert.rejects(api(emp, 'POST', `/v1/quotes/${id}/messages`, { id: 'bad id!', body: 'hi' }), /400 .*bad message id/);
+
+  // Someone else's request does not exist for them (they have the right, but are not the requester or an admin)
+  const before = mes.replies.length;
+  await assert.rejects(other.replyToQuote(id, 'I can answer that'), is(404));
+  // An admin may answer for the requester: the MES is told it was the admin
+  await boss.replyToQuote(id, 'Packing: 10 per box');
+  assert.equal(mes.replies.length, before + 1, 'the refused answer never reached the MES');
+  assert.equal(mes.replies.at(-1)!.by, 'boss');
+  // No Quotations right: refused before anything else
+  await assert.rejects(stranger.replyToQuote(id, 'hello'), is(403));
+
+  const log = await boss.getAuditLog();
+  assert.ok(log.some((e) => e.action === 'quote.reply' && e.actor === 'emp' && e.detail.includes(sent.request.requestNo)));
+  assert.ok(!log.some((e) => e.action === 'quote.reply' && e.detail.includes('Ra 0.8')), 'the answer itself is not written to the audit log');
+  off();
 });

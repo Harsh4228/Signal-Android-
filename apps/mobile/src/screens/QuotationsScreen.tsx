@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { errorCodes, isErrorWithCode, pick, types } from '@react-native-documents/picker';
-import { Box, CheckCircle2, FileText, Paperclip, Plus, Send, Trophy, Undo2, X, XCircle } from 'lucide-react-native';
+import { Box, CheckCircle2, FileText, HelpCircle, Paperclip, Plus, Send, Trophy, Undo2, X, XCircle } from 'lucide-react-native';
 import {
   QUOTE_MAX_FILE_BYTES,
+  QUOTE_MESSAGE_MAX,
   quoteFileAllowed,
   toBase64,
   type QuoteFileKind,
@@ -49,6 +50,40 @@ interface Picked {
 }
 /** Files picked this session, by request: a failed upload is tried again without picking them again */
 const pickedFiles = new Map<string, Map<string, Picked>>();
+/** An answer that failed to send keeps its id: sending the same text again cannot add it twice in the MES */
+const replyIds = new Map<string, { text: string; id: string }>();
+const OPEN_STATUSES: QuoteStatus[] = ['RECEIVED', 'IN_PROGRESS', 'NEED_INFO', 'QUOTED'];
+const when = (iso: string) => {
+  const d = new Date(iso);
+  return `${d.toLocaleDateString()} ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+};
+
+/** The shop's questions and the answers on one request; the question the shop waits on stands out */
+function QuoteThread({ q }: { q: QuoteView }) {
+  const messages = q.messages ?? [];
+  if (!messages.length) return null;
+  const waitingOn = q.status === 'NEED_INFO' ? messages.map((m) => m.direction).lastIndexOf('SHOP') : -1;
+  return (
+    <View style={{ gap: 6 }}>
+      {messages.map((m, i) => {
+        const shop = m.direction === 'SHOP';
+        const waiting = i === waitingOn;
+        return (
+          <View key={m.id} style={[styles.msg, shop ? styles.msgShop : styles.msgMine, waiting && styles.msgWaiting]}>
+            <View style={[s.row, { gap: 5, flexWrap: 'wrap' }]}>
+              {shop && <HelpCircle size={13} color={waiting ? colors.warn : colors.muted} />}
+              <Text style={{ fontSize: 12, fontWeight: '700', color: waiting ? colors.warn : colors.muted }}>
+                {shop ? `${waiting ? 'The shop asks' : 'The shop'}${m.author ? ` · ${m.author}` : ''}` : (m.author ?? 'Answer')}
+              </Text>
+              <Text style={{ fontSize: 12, color: colors.faint }}>{when(m.createdAt)}</Text>
+            </View>
+            <Text style={{ color: colors.text, fontSize: 14.5, marginTop: 2 }}>{m.body}</Text>
+          </View>
+        );
+      })}
+    </View>
+  );
+}
 
 async function uploadAll(id: string, tickets: QuoteUploadTicket[], files: Map<string, Picked>) {
   const missing: string[] = [];
@@ -97,6 +132,9 @@ export function QuotationsScreen({ navigate, onToast }: { navigate: (r: Route) =
   const [pdf, setPdf] = useState<{ name: string; b64: string } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  /** The answer being written, by request, and the request whose answer is on its way */
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [replying, setReplying] = useState<string | null>(null);
   const close = () => navigate({ name: 'list' });
   useBack(pdf ? () => setPdf(null) : creating ? null : close);
 
@@ -150,6 +188,26 @@ export function QuotationsScreen({ navigate, onToast }: { navigate: (r: Route) =
     ]);
   }
 
+  async function sendReply(q: QuoteView) {
+    const text = (drafts[q.id] ?? '').trim();
+    if (!text) return;
+    const kept = replyIds.get(q.id);
+    const id = kept?.text === text ? kept.id : newId();
+    replyIds.set(q.id, { text, id });
+    setReplying(q.id);
+    try {
+      const updated = await client.replyToQuote(q.id, text, id);
+      replyIds.delete(q.id);
+      setDrafts((d) => ({ ...d, [q.id]: '' }));
+      setRows((r) => r?.map((x) => (x.id === q.id ? updated : x)) ?? r);
+      onToast('Answer sent to the shop');
+    } catch (e) {
+      onToast(errorText(e));
+    } finally {
+      setReplying(null);
+    }
+  }
+
   async function retryFiles(q: QuoteView) {
     const files = pickedFiles.get(q.id) ?? new Map<string, Picked>();
     setBusy(q.id);
@@ -193,6 +251,7 @@ export function QuotationsScreen({ navigate, onToast }: { navigate: (r: Route) =
       />
       <ScrollView
         contentContainerStyle={{ padding: 12, gap: 10, paddingBottom: 32 }}
+        keyboardShouldPersistTaps="handled"
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => (setRefreshing(true), void reload())} />}
       >
         {c.isAdmin && (
@@ -220,6 +279,10 @@ export function QuotationsScreen({ navigate, onToast }: { navigate: (r: Route) =
             const st = STATUS[q.status] ?? { label: q.status, tone: 'wait' as const };
             const [bg, fg] = TONE[st.tone];
             const open = ['RECEIVED', 'IN_PROGRESS', 'NEED_INFO'].includes(q.status);
+            const asked = q.status === 'NEED_INFO';
+            // The requester (or an admin) answers while the request is open and the shop has written
+            const canReply = OPEN_STATUSES.includes(q.status) && (asked || !!q.messages?.length) && (q.requestedBy === c.account?.username || c.isAdmin);
+            const draft = drafts[q.id] ?? '';
             return (
               <View key={q.id} style={styles.card}>
                 <View style={[s.row, { alignItems: 'flex-start', gap: 8 }]}>
@@ -269,6 +332,31 @@ export function QuotationsScreen({ navigate, onToast }: { navigate: (r: Route) =
                   <Banner kind="warn" icon={Paperclip}>
                     Not received yet: {q.waitingFiles.map((f) => f.fileName).join(', ')}
                   </Banner>
+                )}
+                <QuoteThread q={q} />
+                {canReply && (
+                  <View style={{ gap: 8 }}>
+                    <Field
+                      value={draft}
+                      onChangeText={(v) => setDrafts((d) => ({ ...d, [q.id]: v }))}
+                      maxLength={QUOTE_MESSAGE_MAX}
+                      multiline
+                      editable={replying !== q.id}
+                      placeholder={asked ? 'Your answer for the shop…' : 'Write to the shop…'}
+                      accessibilityLabel={`Answer for the shop about ${q.requestNo}`}
+                      autoCapitalize="sentences"
+                      autoCorrect
+                      style={{ minHeight: 60, textAlignVertical: 'top' }}
+                    />
+                    <Button
+                      title="Send answer"
+                      variant={asked ? 'primary' : 'secondary'}
+                      icon={Send}
+                      busy={replying === q.id}
+                      disabled={!draft.trim()}
+                      onPress={() => void sendReply(q)}
+                    />
+                  </View>
                 )}
                 <View style={[s.row, { gap: 8, flexWrap: 'wrap' }]}>
                   {q.revision >= 0 && <Button title="Open quotation" variant="primary" icon={FileText} busy={busy === q.id} onPress={() => void openPdf(q)} />}
@@ -425,6 +513,10 @@ const styles = StyleSheet.create({
   card: { backgroundColor: colors.surface, borderRadius: 14, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line, padding: 14, gap: 10 },
   badge: { paddingHorizontal: 10, paddingVertical: 4, borderRadius: 999 },
   price: { backgroundColor: colors.okSoft, borderRadius: 10, padding: 10, gap: 6 },
+  msg: { maxWidth: '90%', paddingHorizontal: 10, paddingVertical: 7, borderRadius: 10 },
+  msgShop: { alignSelf: 'flex-start', backgroundColor: colors.hover },
+  msgMine: { alignSelf: 'flex-end', backgroundColor: colors.accentSoft },
+  msgWaiting: { backgroundColor: colors.warnSoft, borderLeftWidth: 3, borderLeftColor: colors.warn },
   chip: { paddingHorizontal: 14, paddingVertical: 7, borderRadius: 999, borderWidth: 1, borderColor: colors.line, backgroundColor: colors.surface },
   fileRow: { gap: 10, borderWidth: 1, borderColor: colors.line, borderRadius: 10, paddingLeft: 12, paddingRight: 6, paddingVertical: 6, backgroundColor: colors.surface },
 });

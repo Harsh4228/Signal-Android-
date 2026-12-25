@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { Box, CheckCircle2, FileText, Loader2, Paperclip, Plus, RefreshCw, Send, Trophy, Undo2, X, XCircle } from 'lucide-react';
+import { Box, CheckCircle2, FileText, HelpCircle, Loader2, Paperclip, Plus, RefreshCw, Send, Trophy, Undo2, X, XCircle } from 'lucide-react';
 import {
   QUOTE_FILE_EXT,
   QUOTE_MAX_FILE_BYTES,
+  QUOTE_MESSAGE_MAX,
   quoteFileAllowed,
   type QuoteFileKind,
   type QuoteStatus,
@@ -36,6 +37,36 @@ const DRAFT_KEY = 'cellmate-quote-draft';
 
 /** Files picked this session, by request: a failed upload is tried again without picking them again */
 const pickedFiles = new Map<string, Map<string, File>>();
+/** An answer that failed to send keeps its id: sending the same text again cannot add it twice in the MES */
+const replyIds = new Map<string, { text: string; id: string }>();
+const OPEN_STATUSES: QuoteStatus[] = ['RECEIVED', 'IN_PROGRESS', 'NEED_INFO', 'QUOTED'];
+
+/** The shop's questions and the answers on one request; the question the shop waits on stands out */
+function QuoteThread({ q }: { q: QuoteView }) {
+  const messages = q.messages ?? [];
+  if (!messages.length) return null;
+  const waitingOn = q.status === 'NEED_INFO' ? messages.map((m) => m.direction).lastIndexOf('SHOP') : -1;
+  return (
+    <div className="quote-thread">
+      {messages.map((m, i) => (
+        <div key={m.id} className={`quote-msg ${m.direction === 'SHOP' ? 'shop' : 'mine'}${i === waitingOn ? ' waiting' : ''}`}>
+          <div className="quote-msg-head">
+            {m.direction === 'SHOP' ? (
+              <>
+                <HelpCircle size={13} /> {i === waitingOn ? 'The shop asks' : 'The shop'}
+                {m.author ? ` · ${m.author}` : ''}
+              </>
+            ) : (
+              <>{m.author ?? 'Answer'}</>
+            )}
+            <span className="quote-msg-time">{new Date(m.createdAt).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}</span>
+          </div>
+          <div className="quote-msg-body">{m.body}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
 
 async function uploadAll(id: string, tickets: QuoteUploadTicket[], files: Map<string, File>) {
   const missing: string[] = [];
@@ -58,6 +89,9 @@ export function QuotationsPanel({ onClose, onToast, mesName }: { onClose: () => 
   const [creating, setCreating] = useState(false);
   const [pdf, setPdf] = useState<{ name: string; data: Uint8Array } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  /** The answer being written, by request, and the request whose answer is on its way */
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [replying, setReplying] = useState<string | null>(null);
 
   const reload = () =>
     client
@@ -69,10 +103,30 @@ export function QuotationsPanel({ onClose, onToast, mesName }: { onClose: () => 
       });
   useEffect(() => {
     void reload();
-    // The MES says something changed (a quotation arrived): reload
+    // The MES says something changed (a question from the shop, a quotation arrived): reload
     const off = client.on('quotes', () => void reload());
     return off;
   }, [everyone]);
+
+  async function sendReply(q: QuoteView) {
+    const text = (drafts[q.id] ?? '').trim();
+    if (!text) return;
+    const kept = replyIds.get(q.id);
+    const id = kept?.text === text ? kept.id : newId();
+    replyIds.set(q.id, { text, id });
+    setReplying(q.id);
+    try {
+      const updated = await client.replyToQuote(q.id, text, id);
+      replyIds.delete(q.id);
+      setDrafts((d) => ({ ...d, [q.id]: '' }));
+      setRows((r) => r?.map((x) => (x.id === q.id ? updated : x)) ?? r);
+      onToast('Answer sent to the shop');
+    } catch (e) {
+      onToast(errorText(e));
+    } finally {
+      setReplying(null);
+    }
+  }
 
   async function openPdf(q: QuoteView, revision?: number) {
     setBusy(q.id);
@@ -159,7 +213,11 @@ export function QuotationsPanel({ onClose, onToast, mesName }: { onClose: () => 
           <div className="quote-list">
             {rows.map((q) => {
               const st = QUOTE_STATUS[q.status] ?? { label: q.status, tone: 'wait' as const };
-              const open = ['RECEIVED', 'IN_PROGRESS', 'NEED_INFO', 'QUOTED'].includes(q.status);
+              const open = OPEN_STATUSES.includes(q.status);
+              const asked = q.status === 'NEED_INFO';
+              // The requester (or an admin) answers while the request is open and the shop has written
+              const canReply = open && (asked || !!q.messages?.length) && (q.requestedBy === c.account?.username || c.isAdmin);
+              const draft = drafts[q.id] ?? '';
               return (
                 <div key={q.id} className="quote-card">
                   <div className="row quote-head">
@@ -199,6 +257,29 @@ export function QuotationsPanel({ onClose, onToast, mesName }: { onClose: () => 
                         <span>Send again</span>
                         <input type="file" multiple hidden onChange={(e) => void retryFiles(q, e.target.files)} />
                       </label>
+                    </div>
+                  )}
+                  <QuoteThread q={q} />
+                  {canReply && (
+                    <div className="quote-reply">
+                      <textarea
+                        rows={2}
+                        maxLength={QUOTE_MESSAGE_MAX}
+                        value={draft}
+                        placeholder={asked ? 'Your answer for the shop…' : 'Write to the shop…'}
+                        aria-label={`Answer for the shop about ${q.requestNo}`}
+                        disabled={replying === q.id}
+                        onChange={(e) => setDrafts((d) => ({ ...d, [q.id]: e.target.value }))}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                            e.preventDefault();
+                            void sendReply(q);
+                          }
+                        }}
+                      />
+                      <button className={asked ? 'primary' : ''} disabled={replying === q.id || !draft.trim()} onClick={() => void sendReply(q)} title="Send (Ctrl+Enter)">
+                        {replying === q.id ? <Loader2 size={15} className="spin" /> : <Send size={15} />} Send
+                      </button>
                     </div>
                   )}
                   <div className="row quote-actions">
