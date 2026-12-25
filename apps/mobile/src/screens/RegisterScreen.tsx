@@ -283,10 +283,23 @@ function Link({ text, onPress, icon: Icon }: { text: string; onPress: () => void
   );
 }
 
-/** Full-screen camera that reads the QR invite. `onCode` returns true when it was a CellMate invite. */
-function QrScanner({ onCode, onClose }: { onCode: (value: string) => boolean; onClose: () => void }) {
+/**
+ * Full-screen camera that reads a QR code (the invite here; the CNC MES code in Admin → CNC MES). `onCode` returns
+ * true when it was the expected kind of code.
+ */
+export function QrScanner({
+  onCode,
+  onClose,
+  prompt = 'Point the camera at the QR code from your admin',
+  wrongCode = "That's not a CellMate invite. Scan the QR code from your admin.",
+}: {
+  onCode: (value: string) => boolean;
+  onClose: () => void;
+  prompt?: string;
+  wrongCode?: string;
+}) {
   const done = useRef(false);
-  const [hint, setHint] = useState('Point the camera at the QR code from your admin');
+  const [hint, setHint] = useState(prompt);
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => (onClose(), true));
     return () => sub.remove();
@@ -300,7 +313,7 @@ function QrScanner({ onCode, onClose }: { onCode: (value: string) => boolean; on
         onReadCode={(e: { nativeEvent: { codeStringValue: string } }) => {
           if (done.current) return;
           if (onCode(e.nativeEvent.codeStringValue)) done.current = true;
-          else setHint("That's not a CellMate invite. Scan the QR code from your admin.");
+          else setHint(wrongCode);
         }}
       />
       <View style={styles.frame} pointerEvents="none" />

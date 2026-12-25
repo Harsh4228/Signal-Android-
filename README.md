@@ -174,12 +174,23 @@ Admins see **🛡 Admin** in the app (desktop and mobile). Everything in it is a
 | **Departments** | Add, rename and delete the departments admins pick from. A user can be in several. Renaming updates everyone in it; deleting takes it off its members (their other departments stay) |
 | **Groups** | Create groups, rename, add / remove members, delete. Only admins can do this |
 | **Activity log** | Every admin action (accounts, bans, groups, settings) with who, what and when |
+| **CNC MES** | Connect the company's CNC MES for chat quotations, like WhatsApp Web: in the MES Admin → CellMate → Show QR code, here **Scan QR code** (phone) or paste the code (computer), then type the 6 digits shown here in the MES. Disconnect on either side |
 | **Settings** | Allow employees to **edit and delete** their own messages, and to **clear their chat history** (clear chat, delete for me, disappearing messages). Both off by default; admins always can |
 
 - **Block** signs the user out for good: their app deletes its keys and goes back to the sign-in screen, their password stops working and any QR invite is cancelled. While blocked they can't sign in or use a QR, and nobody can message them. **Unblock** alone doesn't let them back in: they need a **new QR code** from the admin (offered right after unblocking). Their account, name, photo, departments and catalog are kept.
 - **Groups** stay end-to-end encrypted: the server stores only the name and member list; the sender's device encrypts a separate copy for each member. Members only accept group messages from people the server lists as members. Members who are banned or have not logged in yet are skipped.
 - **Edit / delete for everyone** travel inside the encrypted messages. Admins can also remove anyone's message in chats they are in (moderation). "Delete for me" is always allowed.
 - **Online / last seen** comes from the server (it knows when you are connected anyway). **Typing…** is sent end-to-end encrypted.
+
+### CNC MES connection (chat quotations)
+
+The server pairs with the MES by X25519 key agreement: the MES public key and a one-time secret come in the QR code,
+this server sends its own public key, and both derive the same link key (HKDF). The 6 digits both screens show come
+from that key, so equal digits prove nobody is in between. Every call between the two servers is signed
+(HMAC-SHA256 over method, path, time, nonce and body hash; 5-minute window, nonces never reused). The link key is
+stored sealed with AES-256-GCM under `SECRETS_KEY` (server environment only). The server only calls `https` MES
+addresses with a public host name. Code: `apps/server/src/mesLink.ts` and `mes.ts`; the MES has the same
+cryptography, and both test suites check the same fixed vectors (`test/mes-link.test.ts`).
 
 ## Admin announcements
 

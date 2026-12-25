@@ -34,6 +34,7 @@ const server = createMeetMeServer(
     publicUrl: process.env.PUBLIC_URL || undefined,
     appDir: process.env.APP_DIR || undefined,
     supportEmail: process.env.SUPPORT_EMAIL || undefined,
+    secretsKey: process.env.SECRETS_KEY || undefined,
   },
   { ...pg, push, apns },
 );

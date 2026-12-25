@@ -44,6 +44,8 @@ services:
       OPEN_REGISTRATION: ${OPEN_REGISTRATION:-0}
       TURN_URLS: turn:${DOMAIN}:3478?transport=udp,turn:${DOMAIN}:3478?transport=tcp
       TURN_SECRET: ${TURN_SECRET:?set TURN_SECRET in infra/.env}
+      # Seals stored integration keys (CNC MES link). Empty = derived from TURN_SECRET.
+      SECRETS_KEY: ${SECRETS_KEY:-}
     volumes:
       - meetme-data:/data
       - ./secrets:/run/meetme-secrets:ro

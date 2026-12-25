@@ -41,6 +41,7 @@ import {
   type AdminUser,
   type AttachmentPointer,
   type AuditEntry,
+  type MesLinkView,
   type ClientFrame,
   DEFAULT_RIGHTS,
   type Feature,
@@ -1374,6 +1375,20 @@ export class MessengerClient extends Emitter<Events> {
 
   getAdminStats(): Promise<AdminStats> {
     return this.http<AdminStats>('GET', '/v1/admin/stats');
+  }
+
+  /** Admin → CNC MES: the connection (chat quotations). While SCANNED, `confirmCode` is the 6 digits to type in the MES. */
+  async getMesLink(): Promise<MesLinkView> {
+    return this.http<MesLinkView>('GET', '/v1/admin/mes');
+  }
+
+  /** Admin → CNC MES: the scanned / pasted code from the MES (Admin → CellMate → Show QR code) */
+  async pairMes(code: string): Promise<MesLinkView> {
+    return this.http<MesLinkView>('POST', '/v1/admin/mes', { code: code.trim() });
+  }
+
+  async disconnectMes(): Promise<void> {
+    await this.http('DELETE', '/v1/admin/mes');
   }
 
   async getAuditLog(limit = 200): Promise<AuditEntry[]> {

@@ -216,3 +216,48 @@ test('a company asked for in the app waits for the owner; suspend cuts it off; t
   await web('DELETE', '/v1/super/session');
   await assert.rejects(web('GET', '/v1/super/companies'), /401/);
 });
+
+test('owner forgot the password: one-time code from the server log, old sessions end', async () => {
+  // The code is only written to the server log: catch it there.
+  const logged: string[] = [];
+  const log = console.log;
+  console.log = (...a: unknown[]) => {
+    logged.push(a.join(' '));
+  };
+  const codeFromLog = () => /Owner password reset: code (\S+)/.exec(logged.filter((l) => l.includes('Owner password reset')).at(-1) ?? '')?.[1];
+  try {
+    const { token: before } = await web<{ token: string }>('POST', '/v1/super/session', { username: 'owner', password: 'owner-password-1' }, {});
+    const oldSession = { authorization: `Bearer ${before}` };
+
+    // Unknown ID: the same answer, and no code is made.
+    await web('POST', '/v1/super/reset/request', { username: 'nobody' }, {});
+    assert.equal(codeFromLog(), undefined);
+    assert.ok(!(await srv.meta('owner_reset')));
+
+    await web('POST', '/v1/super/reset/request', { username: 'owner' }, {});
+    const code = codeFromLog()!;
+    assert.ok(code && code.length >= 8);
+    assert.ok(!(await srv.meta('owner_reset'))!.includes(code), 'only a hash of the code is stored');
+
+    // A second request within a minute keeps the same code (the log can't be flooded).
+    await web('POST', '/v1/super/reset/request', { username: 'owner' }, {});
+    assert.equal(codeFromLog(), code);
+
+    await assert.rejects(web('POST', '/v1/super/reset', { username: 'owner', code: 'wrong-code', password: 'owner-password-2' }, {}), /401 Wrong or expired/);
+    await assert.rejects(web('POST', '/v1/super/reset', { username: 'other', code, password: 'owner-password-2' }, {}), /401/);
+    await assert.rejects(web('POST', '/v1/super/reset', { username: 'owner', code, password: 'short' }, {}), /400/);
+    await web('POST', '/v1/super/reset', { username: 'owner', code, password: 'owner-password-2' }, {});
+
+    // Used once only; the old password and the old session stop working.
+    await assert.rejects(web('POST', '/v1/super/reset', { username: 'owner', code, password: 'owner-password-3' }, {}), /401/);
+    await assert.rejects(web('GET', '/v1/super/companies', undefined, oldSession), /401/);
+    await assert.rejects(web('POST', '/v1/super/session', { username: 'owner', password: 'owner-password-1' }, {}), /401 Wrong ID or password/);
+    const { token } = await web<{ token: string }>('POST', '/v1/super/session', { username: 'owner', password: 'owner-password-2' }, {});
+    assert.ok(token);
+
+    // The used code is gone from the server.
+    assert.ok(!(await srv.meta('owner_reset')));
+  } finally {
+    console.log = log;
+  }
+});

@@ -162,4 +162,13 @@ The installer is created in `apps\desktop\dist\`.
 ## Owner page
 
 https://chat.cellbe.in/super: create, approve, suspend or rename companies and move people between companies.
-Sign in with your owner ID + password.
+Sign in with your owner ID + password (**Show** shows the password while typing; **Remember my ID** keeps the ID on
+that computer).
+
+**Forgot the owner password?** The server sends no e-mail, so the proof is access to the server itself:
+
+1. On the sign-in page click **Forgot password?**, enter the owner ID, click **Get a reset code**.
+2. On the server: `cd ~/meetme/infra && sudo docker compose logs --since 20m server | grep "Owner password reset"`.
+3. Type the code (valid 15 minutes, 5 tries) and the new password twice. Every owner session signs out.
+
+The page never says whether an ID is the owner's, and a new code is made at most once a minute.

@@ -79,8 +79,9 @@ import { ClearHistorySheet } from './ClearHistory';
 import { CommunitiesTab } from './AdminCommunities';
 import { ReportsTab } from './Safety';
 import { GroupRightsScreen, RightsTab } from './RightsScreen';
+import { MesLinkTab } from './MesLinkTab';
 
-type Tab = 'overview' | 'company' | 'users' | 'departments' | 'groups' | 'communities' | 'rights' | 'helpdesk' | 'reports' | 'activity' | 'settings';
+type Tab = 'overview' | 'company' | 'users' | 'departments' | 'groups' | 'communities' | 'rights' | 'helpdesk' | 'reports' | 'activity' | 'mes' | 'settings';
 type Toast = (m: string) => void;
 const TABS: [Tab, string][] = [
   ['overview', 'Overview'],
@@ -93,6 +94,7 @@ const TABS: [Tab, string][] = [
   ['helpdesk', 'Help desk'],
   ['reports', 'Reports'],
   ['activity', 'Activity'],
+  ['mes', 'CNC MES'],
   ['settings', 'Settings'],
 ];
 
@@ -344,6 +346,7 @@ export function AdminScreen({ navigate, onToast }: { navigate: (r: Route) => voi
         </ScrollView>
       )}
       {tab === 'activity' && <Activity />}
+      {tab === 'mes' && <MesLinkTab onToast={onToast} />}
       {tab === 'settings' && <SettingsTab onToast={onToast} />}
     </View>
   );

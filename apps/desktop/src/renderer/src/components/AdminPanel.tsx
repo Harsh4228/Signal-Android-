@@ -7,6 +7,7 @@ import {
   Building2,
   Cake,
   Eraser,
+  Factory,
   IdCard,
   Camera,
   Check,
@@ -85,8 +86,9 @@ import { HelpDeskTab, RightsTab } from './AdminRights';
 import { CameraCapture, ProfileHero } from './Profile';
 import { CompanyTab } from './Company';
 import { CommunitiesTab } from './Channels';
+import { MesLinkTab } from './MesLinkTab';
 
-export type Tab = 'overview' | 'company' | 'users' | 'departments' | 'groups' | 'communities' | 'rights' | 'helpdesk' | 'reports' | 'activity' | 'settings';
+export type Tab = 'overview' | 'company' | 'users' | 'departments' | 'groups' | 'communities' | 'rights' | 'helpdesk' | 'reports' | 'activity' | 'mes' | 'settings';
 /** A QR invite to show: for a new user, or a new one for someone who already exists. */
 type Share = { invite: InviteResponse; name: string; email?: string; renewed: boolean };
 type Toast = (m: string) => void;
@@ -102,6 +104,7 @@ const TABS: [Tab, string, typeof Users][] = [
   ['helpdesk', 'Help desk', Headset],
   ['reports', 'Reports', Flag],
   ['activity', 'Activity log', ScrollText],
+  ['mes', 'CNC MES', Factory],
   ['settings', 'Settings', Settings2],
 ];
 
@@ -185,6 +188,7 @@ export function AdminPanel({ onClose, onToast, initialTab = 'overview', newGroup
           {tab === 'helpdesk' && <HelpDeskTab users={users} departments={departments ?? []} onToast={onToast} />}
           {tab === 'reports' && <ReportsTab onToast={onToast} />}
           {tab === 'activity' && <Activity />}
+          {tab === 'mes' && <MesLinkTab onToast={onToast} />}
           {tab === 'settings' && <SettingsTab onToast={onToast} />}
         </div>
       </div>

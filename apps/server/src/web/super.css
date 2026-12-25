@@ -88,7 +88,24 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 button.ok { background: var(--ok); border-color: var(--ok); color: #fff; }
 button.danger { color: var(--danger); }
 button.link { border: none; background: none; color: var(--accent); padding: 4px 6px; }
-.login { max-width: 380px; margin: 48px auto; }
+.login { max-width: 400px; margin: 40px auto; display: grid; gap: 16px; }
+.login h1 { margin-bottom: 2px; }
+.login-brand { display: flex; align-items: center; gap: 12px; justify-content: center; }
+.logo.big { width: 44px; height: 44px; border-radius: 12px; font-size: 22px; font-weight: 700; }
+.login button.primary { width: 100%; padding: 11px 14px; font-size: 15px; }
+.center-text { text-align: center; }
+.pw { position: relative; display: block; }
+.pw input { padding-right: 64px; }
+.pw-toggle {
+  position: absolute; top: 50%; right: 6px; transform: translateY(-50%);
+  border: none; background: none; color: var(--accent); font-size: 13px; padding: 4px 8px;
+}
+.pw-toggle:hover { text-decoration: underline; }
+.caps { color: var(--warn); font-size: 12px; font-weight: 600; }
+.label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.label-row .link { font-size: 13px; padding: 0; }
+label.check { display: flex; align-items: center; gap: 8px; font-weight: 500; }
+label.check input { width: auto; }
 .error { background: var(--danger-soft); color: var(--danger); border-radius: 10px; padding: 10px 12px; font-size: 14px; }
 .note { background: var(--accent-soft); border-radius: 10px; padding: 10px 12px; font-size: 14px; }
 .pill { font-size: 12px; font-weight: 700; border-radius: 999px; padding: 2px 9px; white-space: nowrap; }

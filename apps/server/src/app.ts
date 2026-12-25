@@ -110,6 +110,8 @@ import {
   type UploadKeysRequest,
 } from '@meetme/core';
 import { LocalBus, type Bus, type BusEvent } from './bus';
+import { MesError, createMesConnector } from './mes';
+import { secretsKeyFrom } from './mesLink';
 import { MOVED, isActive, isOnlineRow, openSqlite, type Db, type GroupRow, type ProductPhoto, type ProductRow, type UserRow } from './db';
 import { CALL_UI_PREFIX, type PushSender } from './push';
 import { APNS_PREFIX, parseAppleToken } from './apns';
@@ -135,6 +137,10 @@ export interface ServerConfig {
   publicUrl?: string;
   /** The built web app (apps/desktop/web/dist), served at /app/. */
   appDir?: string;
+  /** Seals stored integration keys (CNC MES link): 64 hex / 44 base64 characters. Without it: derived from turnSecret. */
+  secretsKey?: string;
+  /** Tests only: allow a CNC MES on http://127.0.0.1 */
+  allowHttpMes?: boolean;
 }
 
 const MAX_BODY = 64 * 1024;
@@ -373,6 +379,18 @@ function checkMemberList(v: unknown): string[] {
   return list.sort();
 }
 
+/** The owner's pending password reset (meta 'owner_reset'): code hash, made / valid until, wrong tries. */
+interface OwnerReset { user: string; hash: string; made: number; until: number; tries: number }
+function parseOwnerReset(raw: string | undefined | null): OwnerReset | null {
+  if (!raw) return null;
+  try {
+    const r = JSON.parse(raw) as OwnerReset;
+    return typeof r.user === 'string' && typeof r.hash === 'string' ? r : null;
+  } catch {
+    return null;
+  }
+}
+
 function checkNewPassword(pw: unknown, old?: string) {
   if (typeof pw !== 'string' || pw.length < MIN_PASSWORD_LENGTH || pw.length > 128) {
     throw new HttpError(400, `Password must be at least ${MIN_PASSWORD_LENGTH} characters`);
@@ -445,6 +463,13 @@ export function createMeetMeServer(
   deps: { db?: Db; bus?: Bus; push?: PushSender | null; apns?: PushSender | null } = {},
 ) {
   const db: Db = deps.db ?? openSqlite(config.dbPath);
+  // CNC MES connection per company (chat quotations): QR pairing, signed calls, link key sealed at rest
+  const mes = createMesConnector({
+    getMeta: (k) => db.getMeta(k),
+    setMeta: (k, v) => db.setMeta(k, v),
+    secretsKey: secretsKeyFrom(config.secretsKey, config.turnSecret),
+    allowHttp: config.allowHttpMes,
+  });
   const bus: Bus = deps.bus ?? new LocalBus();
   const push = deps.push ?? null;
   const apns = deps.apns ?? null;
@@ -1220,6 +1245,65 @@ export function createMeetMeServer(
       await audit(body.username, 'super.setup', body.username, 'owner account created');
       return send(204);
     }
+    // Calls from a connected CNC MES (chat quotations): no user login, signed with the company's link key (mes.ts).
+    if (method === 'POST' && path.startsWith('/v1/integrations/mes/')) {
+      const raw = Buffer.from(await readBody(req, 256 * 1024), 'utf8');
+      let co: string;
+      try {
+        ({ co } = await mes.verifyIncoming(req.headers, method, url.pathname + url.search, raw));
+      } catch (e) {
+        throw new HttpError(e instanceof MesError ? e.status : 401, e instanceof Error ? e.message : 'refused');
+      }
+      if (path === '/v1/integrations/mes/revoked') {
+        await mes.forget(co);
+        await audit('', 'mes.disconnected', co || 'server', 'the CNC MES ended the connection');
+        return send(200, { ok: true });
+      }
+      throw new HttpError(404, 'not found');
+    }
+    // Owner forgot the password. The server has no e-mail, so the proof is access to the server itself: a one-time
+    // reset code (15 minutes, 5 tries) is written to the server log, like the setup code. The answer never tells
+    // whether the ID is the owner's. A new code is made at most once a minute, so the log can't be flooded.
+    if (method === 'POST' && path === '/v1/super/reset/request') {
+      const ip = clientIp(req);
+      if (authFailLimit.isBlocked(ip)) throw new HttpError(429, 'Too many attempts, try again later');
+      authFailLimit.allow(ip);
+      const body = (await readJson(req)) as { username?: unknown };
+      const username = typeof body.username === 'string' ? body.username.trim().toLowerCase() : '';
+      if (username && (await superAdmins()).includes(username)) {
+        const current = parseOwnerReset(await db.getMeta('owner_reset'));
+        if (!current || current.user !== username || current.made < Date.now() - 60_000) {
+          const code = randomBytes(6).toString('base64url');
+          const reset: OwnerReset = { user: username, hash: tokenHash(code), made: Date.now(), until: Date.now() + 15 * 60_000, tries: 0 };
+          await db.setMeta('owner_reset', JSON.stringify(reset));
+          console.log(`Owner password reset: code ${code} for ${username} (valid 15 minutes)`);
+          await audit(username, 'super.reset_requested', username, `reset code asked for from ${ip}`);
+        }
+      }
+      return send(204);
+    }
+    if (method === 'POST' && path === '/v1/super/reset') {
+      const ip = clientIp(req);
+      if (authFailLimit.isBlocked(ip)) throw new HttpError(429, 'Too many attempts, try again later');
+      const body = (await readJson(req)) as { username?: unknown; code?: unknown; password?: unknown };
+      const username = typeof body.username === 'string' ? body.username.trim().toLowerCase() : '';
+      const reset = parseOwnerReset(await db.getMeta('owner_reset'));
+      const live = !!reset && reset.user === username && reset.until > Date.now() && reset.tries < 5;
+      const given = typeof body.code === 'string' ? tokenHash(body.code.trim()) : '';
+      const right = live && given.length === reset!.hash.length && timingSafeEqual(Buffer.from(given), Buffer.from(reset!.hash));
+      if (!right) {
+        authFailLimit.allow(ip);
+        if (live) await db.setMeta('owner_reset', JSON.stringify({ ...reset!, tries: reset!.tries + 1 }));
+        throw new HttpError(401, 'Wrong or expired reset code. Ask for a new one.');
+      }
+      checkNewPassword(body.password);
+      await db.setPassword(username, await hashPassword(body.password as string), false);
+      await db.setMeta('owner_reset', '');
+      // Every owner web session of this ID ends: whoever knew the old password is signed out.
+      for (const [k, s] of webSessions) if (s.user === username) webSessions.delete(k);
+      await audit(username, 'super.password_reset', username, 'password reset with the code from the server log');
+      return send(204);
+    }
     if (path === '/v1/super/session') {
       if (method === 'DELETE') {
         const t = String(req.headers.authorization ?? '').replace(/^Bearer /, '');
@@ -1239,7 +1323,7 @@ export function createMeetMeServer(
           (await superAdmins()).includes(user.username);
         if (!ok) {
           authFailLimit.allow(ip);
-          throw new HttpError(401, 'Wrong company, ID or password (or not the server owner)');
+          throw new HttpError(401, 'Wrong ID or password');
         }
         for (const [k, s] of webSessions) if (s.until < Date.now()) webSessions.delete(k);
         const token = randomBytes(32).toString('base64url');
@@ -2069,6 +2153,29 @@ export function createMeetMeServer(
     if (path.startsWith('/v1/admin/')) {
       if (!(await isAdminUser(me))) throw new HttpError(403, 'admin only');
       const co = companyOf(me);
+
+      // CNC MES connection (chat quotations): scan the MES QR code, check the 6 digits in the MES, disconnect.
+      if (path === '/v1/admin/mes') {
+        try {
+          if (method === 'GET') return send(200, await mes.view(co));
+          if (method === 'POST') {
+            const body = (await readJson(req)) as { code?: unknown };
+            if (typeof body.code !== 'string' || body.code.length > 4000) throw new HttpError(400, 'Scan or paste the code from the CNC MES (Admin → CellMate)');
+            const own = config.publicUrl || `${config.trustProxy && req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http'}://${req.headers.host}`;
+            const name = (await companyInfo(co))?.name ?? co;
+            const v = await mes.pair(co, name, body.code, me, own);
+            await audit(me, 'mes.paired', co || 'server', `scanned the QR code of ${v.mesCompanyName ?? 'the CNC MES'}`);
+            return send(200, v);
+          }
+          if (method === 'DELETE') {
+            if (await mes.disconnect(co)) await audit(me, 'mes.disconnected', co || 'server', 'disconnected the CNC MES');
+            return send(200, { status: 'NONE' });
+          }
+        } catch (e) {
+          if (e instanceof MesError) throw new HttpError(e.status, e.message);
+          throw e;
+        }
+      }
 
       // The company's name, logo and information sections, shown to everyone at the top of the app.
       if (method === 'PUT' && path === '/v1/admin/company') {

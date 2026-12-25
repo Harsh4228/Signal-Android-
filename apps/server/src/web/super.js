@@ -38,13 +38,21 @@ function saveToken(t) {
   }
 }
 
+const OPEN_PATHS = ['/v1/super/session', '/v1/super/setup', '/v1/super/reset', '/v1/super/reset/request'];
+
 async function api(method, path, body) {
-  const res = await fetch(path, {
-    method,
-    headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(body ? { 'content-type': 'application/json' } : {}) },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  if (res.status === 401 && path !== '/v1/super/session' && path !== '/v1/super/setup') {
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(body ? { 'content-type': 'application/json' } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    throw new Error('The server cannot be reached. Check the internet connection and try again.');
+  }
+  if (res.status === 429) throw new Error('Too many attempts. Wait a minute and try again.');
+  if (res.status === 401 && !OPEN_PATHS.includes(path)) {
     saveToken(null);
     showLogin('You were signed out. Sign in again.');
     throw new Error('signed out');
@@ -65,91 +73,221 @@ async function start() {
   else showLogin();
 }
 
+/** A password box with a show / hide button and a Caps Lock warning. */
+function passwordField(autocomplete, placeholder) {
+  const input = h('input', { type: 'password', autocomplete, placeholder, required: true, spellcheck: 'false', autocapitalize: 'none' });
+  const toggle = h('button', { type: 'button', class: 'pw-toggle', 'aria-label': 'Show password', 'aria-pressed': 'false' }, 'Show');
+  toggle.addEventListener('click', () => {
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    toggle.textContent = show ? 'Hide' : 'Show';
+    toggle.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+    toggle.setAttribute('aria-pressed', String(show));
+    input.focus();
+  });
+  const caps = h('span', { class: 'caps', hidden: true, role: 'status' }, 'Caps Lock is on');
+  const watchCaps = (e) => {
+    if (typeof e.getModifierState === 'function') caps.hidden = !e.getModifierState('CapsLock');
+  };
+  input.addEventListener('keydown', watchCaps);
+  input.addEventListener('keyup', watchCaps);
+  input.addEventListener('blur', () => (caps.hidden = true));
+  return { input, box: h('span', { class: 'pw' }, input, toggle), caps };
+}
+
+/** The page frame of every sign-in screen: logo, title, lead text, the form, a footer line. */
+function authScreen(title, lead, form, footer) {
+  who.replaceChildren();
+  app.replaceChildren(
+    h(
+      'div',
+      { class: 'login' },
+      h('div', { class: 'login-brand' }, h('span', { class: 'logo big' }, 'C'), h('div', {}, h('div', { class: 'title' }, 'CellMate'), h('div', { class: 'muted small' }, 'Server owner console'))),
+      h('div', { class: 'card stack' }, h('div', {}, h('h1', {}, title), h('div', { class: 'muted small' }, lead)), form),
+      footer ? h('div', { class: 'muted small center-text' }, footer) : null,
+    ),
+  );
+}
+
+/** Runs a form's submit: busy button text, error box, re-enabled at the end. */
+async function submitting(btn, err, busyText, fn) {
+  const text = btn.textContent;
+  err.hidden = true;
+  btn.disabled = true;
+  btn.textContent = busyText;
+  try {
+    await fn();
+  } catch (ex) {
+    err.textContent = ex.message;
+    err.hidden = false;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = text;
+  }
+}
+
 /** First visit: create the owner account. The one-time setup code is in the server log. */
 function showSetup() {
   who.replaceChildren();
-  const err = h('div', { class: 'error', hidden: true });
-  const code = h('input', { autocomplete: 'off', autocapitalize: 'none' });
-  const id = h('input', { autocomplete: 'username', placeholder: 'e.g. harsh', autocapitalize: 'none' });
-  const pw = h('input', { type: 'password', autocomplete: 'new-password' });
-  const pw2 = h('input', { type: 'password', autocomplete: 'new-password' });
+  const err = h('div', { class: 'error', hidden: true, role: 'alert' });
+  const code = h('input', { autocomplete: 'off', autocapitalize: 'none', required: true });
+  const id = h('input', { autocomplete: 'username', placeholder: 'e.g. harsh', autocapitalize: 'none', required: true });
+  const p1 = passwordField('new-password');
+  const p2 = passwordField('new-password');
+  const pw = p1.input;
+  const pw2 = p2.input;
   const btn = h('button', { class: 'primary', type: 'submit' }, 'Create owner account');
   const form = h(
     'form',
     {
-      class: 'card stack',
-      onsubmit: async (e) => {
+      class: 'stack',
+      onsubmit: (e) => {
         e.preventDefault();
-        err.hidden = true;
         if (pw.value !== pw2.value) {
           err.textContent = 'The two passwords are different';
           err.hidden = false;
           return;
         }
-        btn.disabled = true;
         const username = id.value.trim().toLowerCase();
-        try {
+        return submitting(btn, err, 'Creating…', async () => {
           await api('POST', '/v1/super/setup', { code: code.value.trim(), username, password: pw.value });
           const r = await api('POST', '/v1/super/session', { username, password: pw.value });
           saveToken(r.token);
           await load();
-        } catch (ex) {
-          err.textContent = ex.message;
-          err.hidden = false;
-        } finally {
-          btn.disabled = false;
-        }
+        });
       },
     },
-    h('h1', {}, 'Set up the owner account'),
-    h('div', { class: 'muted small' }, 'You own this CellMate server: you create the companies that may use it. You sign in here with this ID and password (no company code).'),
     h('label', {}, 'Setup code', code, h('span', { class: 'muted small' }, 'Shown once in the server log ("Owner setup: … setup code …").')),
     h('label', {}, 'Your ID', id),
-    h('label', {}, 'Password (at least 8 characters)', pw),
-    h('label', {}, 'Confirm password', pw2),
+    h('label', {}, 'Password (at least 8 characters)', p1.box, p1.caps),
+    h('label', {}, 'Confirm password', p2.box, p2.caps),
     err,
     btn,
   );
-  app.replaceChildren(h('div', { class: 'login' }, form));
+  authScreen('Set up the owner account', 'You own this CellMate server: you create the companies that may use it. You sign in here with this ID and password (no company code).', form);
   code.focus();
 }
 
+const LAST_ID = 'cellmate-super-id';
+const lastId = () => {
+  try {
+    return localStorage.getItem(LAST_ID) || '';
+  } catch {
+    return '';
+  }
+};
+const rememberId = (v) => {
+  try {
+    if (v) localStorage.setItem(LAST_ID, v);
+    else localStorage.removeItem(LAST_ID);
+  } catch {
+    // storage blocked
+  }
+};
+
 function showLogin(message) {
-  who.replaceChildren();
-  const err = h('div', { class: 'error', hidden: !message }, message || '');
-  const id = h('input', { autocomplete: 'username', placeholder: 'e.g. harsh', autocapitalize: 'none' });
-  const pw = h('input', { type: 'password', autocomplete: 'current-password' });
+  const err = h('div', { class: 'error', hidden: !message, role: 'alert' }, message || '');
+  const id = h('input', { autocomplete: 'username', placeholder: 'e.g. harsh', autocapitalize: 'none', spellcheck: 'false', required: true, value: lastId() });
+  const p = passwordField('current-password');
+  const remember = h('input', { type: 'checkbox', checked: !!lastId() });
   const btn = h('button', { class: 'primary', type: 'submit' }, 'Sign in');
   const form = h(
     'form',
     {
-      class: 'card stack',
-      onsubmit: async (e) => {
+      class: 'stack',
+      onsubmit: (e) => {
         e.preventDefault();
-        err.hidden = true;
-        btn.disabled = true;
-        try {
-          const r = await api('POST', '/v1/super/session', { username: id.value.trim().toLowerCase(), password: pw.value });
+        const username = id.value.trim().toLowerCase();
+        return submitting(btn, err, 'Signing in…', async () => {
+          const r = await api('POST', '/v1/super/session', { username, password: p.input.value });
+          rememberId(remember.checked ? username : '');
           saveToken(r.token);
-          pw.value = '';
+          p.input.value = '';
           await load();
-        } catch (ex) {
-          err.textContent = ex.message;
-          err.hidden = false;
-        } finally {
-          btn.disabled = false;
-        }
+        });
       },
     },
-    h('h1', {}, 'Server owner sign-in'),
-    h('div', { class: 'muted small' }, 'Create companies, approve requests and move people between companies.'),
     h('label', {}, 'Owner ID', id),
-    h('label', {}, 'Password', pw),
+    h('label', {}, 'Password', p.box, p.caps),
+    h(
+      'div',
+      { class: 'label-row' },
+      h('label', { class: 'check' }, remember, 'Remember my ID'),
+      h('button', { type: 'button', class: 'link', onclick: () => showForgot(id.value.trim().toLowerCase()) }, 'Forgot password?'),
+    ),
     err,
     btn,
   );
-  app.replaceChildren(h('div', { class: 'login' }, form));
+  authScreen('Sign in', 'Create companies, approve requests and move people between companies.', form, 'Signed-in sessions end after 8 hours or when this tab is closed.');
+  (id.value ? p.input : id).focus();
+}
+
+/**
+ * Forgot password: step 1 asks for a reset code (written to the server log — only someone with access to the server
+ * can read it), step 2 sets a new password with that code.
+ */
+function showForgot(prefill) {
+  const err = h('div', { class: 'error', hidden: true, role: 'alert' });
+  const id = h('input', { autocomplete: 'username', placeholder: 'e.g. harsh', autocapitalize: 'none', spellcheck: 'false', required: true, value: prefill || lastId() });
+  const btn = h('button', { class: 'primary', type: 'submit' }, 'Get a reset code');
+  const form = h(
+    'form',
+    {
+      class: 'stack',
+      onsubmit: (e) => {
+        e.preventDefault();
+        const username = id.value.trim().toLowerCase();
+        return submitting(btn, err, 'Sending…', async () => {
+          await api('POST', '/v1/super/reset/request', { username });
+          showResetCode(username);
+        });
+      },
+    },
+    h('label', {}, 'Owner ID', id),
+    err,
+    btn,
+    h('button', { type: 'button', class: 'link', onclick: () => showLogin() }, '← Back to sign in'),
+  );
+  authScreen('Reset your password', 'This server sends no e-mail. A one-time reset code is written to the server log, so only someone with access to the server can reset the owner password.', form);
   id.focus();
+}
+
+function showResetCode(username) {
+  const err = h('div', { class: 'error', hidden: true, role: 'alert' });
+  const code = h('input', { autocomplete: 'one-time-code', autocapitalize: 'none', spellcheck: 'false', required: true, placeholder: 'e.g. Xy3_k9Qa' });
+  const p1 = passwordField('new-password', 'At least 8 characters');
+  const p2 = passwordField('new-password');
+  const btn = h('button', { class: 'primary', type: 'submit' }, 'Set new password');
+  const form = h(
+    'form',
+    {
+      class: 'stack',
+      onsubmit: (e) => {
+        e.preventDefault();
+        if (p1.input.value !== p2.input.value) {
+          err.textContent = 'The two passwords are different';
+          err.hidden = false;
+          return;
+        }
+        return submitting(btn, err, 'Saving…', async () => {
+          await api('POST', '/v1/super/reset', { username, code: code.value.trim(), password: p1.input.value });
+          showLogin();
+          const note = h('div', { class: 'note', role: 'status' }, 'Password changed. Sign in with the new password.');
+          document.querySelector('.login .card form')?.prepend(note);
+        });
+      },
+    },
+    h('div', { class: 'note' }, 'If ', h('b', {}, username), ' is the owner ID, a code is now in the server log (valid 15 minutes). On the server run:'),
+    h('div', { class: 'code' }, 'cd ~/meetme/infra && sudo docker compose logs --since 20m server | grep "Owner password reset"'),
+    h('label', {}, 'Reset code', code),
+    h('label', {}, 'New password', p1.box, p1.caps),
+    h('label', {}, 'Confirm new password', p2.box, p2.caps),
+    err,
+    btn,
+    h('div', { class: 'row' }, h('button', { type: 'button', class: 'link', onclick: () => showForgot(username) }, 'Get a new code'), h('button', { type: 'button', class: 'link', onclick: () => showLogin() }, 'Back to sign in')),
+  );
+  authScreen('Enter the reset code', 'Every owner session signs out once the password is changed.', form);
+  code.focus();
 }
 
 async function signOut() {
