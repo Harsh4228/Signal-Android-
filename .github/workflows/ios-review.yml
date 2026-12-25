@@ -1,0 +1,46 @@
+# Sends an iPhone build that is already in App Store Connect (from "iOS TestFlight") to Apple for App Store review.
+# Runs by hand only: Actions tab > iOS App Store review > Run workflow. "check" only reads and shows what Apple has
+# (and what is missing); "submit" makes the version, attaches the build, sets "What's new" and sends it for review.
+# Uses the same App Store Connect key secrets as the TestFlight build. Logs show no personal data (public repo).
+name: iOS App Store review
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: check (read only) or submit (send for review)
+        type: choice
+        options: [check, submit]
+        default: check
+      version:
+        description: App version, e.g. 1.7.0
+        required: true
+      build:
+        description: Build number in App Store Connect, e.g. 22
+        required: true
+      whats_new:
+        description: What's new in this version (shown on the App Store)
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: App Store Connect
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          MODE: ${{ inputs.mode }}
+          VERSION: ${{ inputs.version }}
+          BUILD: ${{ inputs.build }}
+          WHATS_NEW: ${{ inputs.whats_new }}
+        run: node scripts/asc-review.mjs "$MODE" "$VERSION" "$BUILD" "$WHATS_NEW"
