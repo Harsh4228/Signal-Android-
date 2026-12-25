@@ -97,8 +97,10 @@ import {
   QUOTE_MAX_FILES,
   QUOTE_MAX_FILE_BYTES,
   QUOTE_MESSAGE_MAX,
+  QUOTE_SUPPLIES,
   quoteFileAllowed,
   type NewQuoteRequest,
+  type QuoteSupply,
   type QuoteAccess,
   type QuoteFileKind,
   type QuoteList,
@@ -409,6 +411,11 @@ function checkQuoteRequest(raw: unknown): NewQuoteRequest {
   }
   const neededBy = text('neededBy', 10, false);
   if (neededBy && !/^\d{4}-\d{2}-\d{2}$/.test(neededBy)) throw new HttpError(400, 'neededBy: YYYY-MM-DD');
+  // Older apps send no quote type: the shop supplies the material, as before
+  if (b.supply !== undefined && b.supply !== null && !QUOTE_SUPPLIES.includes(b.supply as QuoteSupply)) {
+    throw new HttpError(400, 'supply must be WITH_MATERIAL or JOB_WORK');
+  }
+  const supply: QuoteSupply = (b.supply as QuoteSupply | null | undefined) ?? 'WITH_MATERIAL';
   const files = Array.isArray(b.files) ? b.files : [];
   if (files.length > QUOTE_MAX_FILES) throw new HttpError(400, `Up to ${QUOTE_MAX_FILES} files`);
   const checked = files.map((f) => {
@@ -427,6 +434,7 @@ function checkQuoteRequest(raw: unknown): NewQuoteRequest {
     partName: text('partName', 255, true)!,
     partNo: text('partNo', 100, false),
     material: text('material', 255, false),
+    supply,
     quantities: quantities as number[],
     neededBy,
     notes: text('notes', 4000, false),

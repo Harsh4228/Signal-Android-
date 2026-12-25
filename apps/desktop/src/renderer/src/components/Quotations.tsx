@@ -7,6 +7,7 @@ import {
   quoteFileAllowed,
   type QuoteFileKind,
   type QuoteStatus,
+  type QuoteSupply,
   type QuoteUploadTicket,
   type QuoteView,
 } from '@meetme/core';
@@ -227,6 +228,7 @@ export function QuotationsPanel({ onClose, onToast, mesName }: { onClose: () => 
                       <div className="quote-title">{q.partName}{q.partNo ? <span className="muted small"> · {q.partNo}</span> : null}</div>
                       <div className="muted small">
                         {q.requestNo} · for {q.customerName} · {q.quantities.map((n) => n.toLocaleString('en-IN')).join(' / ')} pcs
+                        {q.supply === 'JOB_WORK' ? ' · job work' : ''}
                         {everyone && q.requestedByName ? ` · by ${q.requestedByName}` : ''}
                       </div>
                     </div>
@@ -343,11 +345,18 @@ interface Draft {
   partName: string;
   partNo: string;
   material: string;
+  /** With material (the shop buys it) or job work (the customer sends it) */
+  supply: QuoteSupply;
   quantities: string;
   neededBy: string;
   notes: string;
 }
-const emptyDraft: Draft = { customerName: '', partName: '', partNo: '', material: '', quantities: '', neededBy: '', notes: '' };
+const emptyDraft: Draft = { customerName: '', partName: '', partNo: '', material: '', supply: 'WITH_MATERIAL', quantities: '', neededBy: '', notes: '' };
+/** The quote type choice: what each means in one line */
+const SUPPLY_CHOICES: [QuoteSupply, string, string][] = [
+  ['WITH_MATERIAL', 'With material', 'The shop buys the material: the price is for the finished part'],
+  ['JOB_WORK', 'Job work', 'You send the material free of cost: the price is for the machining only'],
+];
 const loadDraft = (): Draft => {
   try {
     return { ...emptyDraft, ...(JSON.parse(localStorage.getItem(DRAFT_KEY) ?? '{}') as Partial<Draft>) };
@@ -427,6 +436,7 @@ function QuoteForm({ onClose, onSent, onError }: { onClose: () => void; onSent: 
         partName: d.partName.trim(),
         partNo: d.partNo.trim() || null,
         material: d.material.trim() || null,
+        supply: d.supply === 'JOB_WORK' ? 'JOB_WORK' : 'WITH_MATERIAL',
         quantities,
         neededBy: d.neededBy || null,
         notes: d.notes.trim() || null,
@@ -478,8 +488,19 @@ function QuoteForm({ onClose, onSent, onError }: { onClose: () => void; onSent: 
             Part / drawing no.
             <input value={d.partNo} maxLength={100} onChange={set('partNo')} placeholder="Optional" />
           </label>
+          <div className="field-label span-2">
+            Quote type
+            <div className="seg">
+              {SUPPLY_CHOICES.map(([value, label]) => (
+                <button key={value} type="button" className={d.supply === value ? 'active' : ''} onClick={() => setD((x) => ({ ...x, supply: value }))}>
+                  {label}
+                </button>
+              ))}
+            </div>
+            <span className="small muted">{SUPPLY_CHOICES.find(([value]) => value === d.supply)?.[2]}</span>
+          </div>
           <label className="field-label">
-            Material
+            {d.supply === 'JOB_WORK' ? 'Material (you send it)' : 'Material'}
             <input value={d.material} maxLength={255} onChange={set('material')} placeholder="e.g. EN8, SS304" />
           </label>
           <label className="field-label">

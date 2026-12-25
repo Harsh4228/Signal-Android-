@@ -333,11 +333,14 @@ test('quotations: only with the right and a connection; the request goes to the 
   // Bad input is stopped here already
   await assert.rejects(emp.createQuote({ ...input, quantities: [] }), is(400, /Give 1 to 6 quantities/));
   await assert.rejects(emp.createQuote({ ...input, files: [{ kind: 'MODEL', fileName: 'virus.exe', sizeBytes: 5 }] }), is(400, /virus.exe: this kind of file is not accepted/));
+  await assert.rejects(emp.createQuote({ ...input, supply: 'FREE' as never }), is(400, /supply must be WITH_MATERIAL or JOB_WORK/));
 
   // Send: the MES gets the request with who sent it (the server says who, the app cannot)
   const sent = await emp.createQuote({ ...input, requestedBy: 'boss' } as typeof input);
   assert.equal(sent.request.requestNo, 'CQ-26-00001');
   assert.equal(mes.requests[0]!.requestedBy, 'emp');
+  // No quote type from the app (older apps): the shop supplies the material
+  assert.equal(mes.requests[0]!.body.supply, 'WITH_MATERIAL');
   assert.equal(sent.uploads.length, 1);
   // The file goes straight to the MES with its ticket — the chat server never sees it
   await emp.uploadQuoteFile(sent.uploads[0]!, new TextEncoder().encode('%PDF-drawng'));
@@ -383,7 +386,9 @@ test('quotations: only with the right and a connection; the request goes to the 
   assert.equal(new TextDecoder().decode((await emp.quotePdf(input.externalId, undefined, true)).data), '%PDF-1.4 fake quotation');
 
   // Browser app upload through this server: streamed to the MES file link, nothing kept here
-  const viaWeb = await emp.createQuote({ ...input, externalId: 'req-web-1' });
+  const viaWeb = await emp.createQuote({ ...input, externalId: 'req-web-1', supply: 'JOB_WORK' });
+  // Job work goes to the MES as chosen
+  assert.equal(mes.requests.find((x) => x.id === 'req-web-1')!.body.supply, 'JOB_WORK');
   await emp.uploadQuoteFile(viaWeb.uploads[0]!, new TextEncoder().encode('%PDF-web-1'), true);
   assert.equal([...mes.uploads.values()].find((u) => u.requestId === 'req-web-1')!.got?.toString(), '%PDF-web-1');
   // ...but only to this company's MES file links: no open relay to other addresses

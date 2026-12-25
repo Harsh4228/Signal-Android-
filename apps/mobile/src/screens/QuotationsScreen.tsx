@@ -9,6 +9,7 @@ import {
   toBase64,
   type QuoteFileKind,
   type QuoteStatus,
+  type QuoteSupply,
   type QuoteUploadTicket,
   type QuoteView,
 } from '@meetme/core';
@@ -296,6 +297,7 @@ export function QuotationsScreen({ navigate, onToast }: { navigate: (r: Route) =
                     </Text>
                     <Text style={[s.muted, { fontSize: 12.5 }]}>
                       {q.quantities.map((n) => n.toLocaleString('en-IN')).join(' / ')} pcs
+                      {q.supply === 'JOB_WORK' ? ' · job work' : ''}
                       {everyone && q.requestedByName ? ` · by ${q.requestedByName}` : ''}
                     </Text>
                   </View>
@@ -402,12 +404,20 @@ interface Draft {
   partName: string;
   partNo: string;
   material: string;
+  /** With material (the shop buys it) or job work (the customer sends it) */
+  supply: QuoteSupply;
   quantities: string;
   neededBy: string;
   notes: string;
 }
+const emptyDraft: Draft = { customerName: '', partName: '', partNo: '', material: '', supply: 'WITH_MATERIAL', quantities: '', neededBy: '', notes: '' };
 /** A draft until Send: the typed fields survive leaving the form (while the app runs) */
-let draft: Draft = { customerName: '', partName: '', partNo: '', material: '', quantities: '', neededBy: '', notes: '' };
+let draft: Draft = emptyDraft;
+/** The quote type choice: what each means in one line */
+const SUPPLY_CHOICES: [QuoteSupply, string, string][] = [
+  ['WITH_MATERIAL', 'With material', 'The shop buys the material: the price is for the finished part'],
+  ['JOB_WORK', 'Job work', 'You send the material free of cost: the price is for the machining only'],
+];
 
 function FileRow({ label, kind, file, onPick, onRemove }: { label: string; kind: QuoteFileKind; file: Picked | null; onPick: () => void; onRemove: () => void }) {
   const Icon = kind === 'MODEL' ? Box : FileText;
@@ -459,6 +469,7 @@ function QuoteForm({ onClose, onSent, onError }: { onClose: () => void; onSent: 
         partName: d.partName.trim(),
         partNo: d.partNo.trim() || null,
         material: d.material.trim() || null,
+        supply: d.supply === 'JOB_WORK' ? 'JOB_WORK' : 'WITH_MATERIAL',
         quantities,
         neededBy: d.neededBy || null,
         notes: d.notes.trim() || null,
@@ -470,7 +481,7 @@ function QuoteForm({ onClose, onSent, onError }: { onClose: () => void; onSent: 
       pickedFiles.set(r.request.id, files);
       setStep('Sending the files…');
       await uploadAll(r.request.id, r.uploads, files);
-      draft = { customerName: '', partName: '', partNo: '', material: '', quantities: '', neededBy: '', notes: '' };
+      draft = emptyDraft;
       onSent(`${r.request.requestNo} sent. The quotation comes back here.`);
     } catch (e) {
       // Sending again uses the same id: the MES keeps one request, and the files left are sent then
@@ -486,7 +497,31 @@ function QuoteForm({ onClose, onSent, onError }: { onClose: () => void; onSent: 
         <Field label="Customer" value={d.customerName} onChangeText={set('customerName')} maxLength={255} placeholder="Who asks for the price" autoCapitalize="words" />
         <Field label="Part name" value={d.partName} onChangeText={set('partName')} maxLength={255} placeholder="e.g. Pump shaft" autoCapitalize="sentences" />
         <Field label="Part / drawing no. (optional)" value={d.partNo} onChangeText={set('partNo')} maxLength={100} />
-        <Field label="Material" value={d.material} onChangeText={set('material')} maxLength={255} placeholder="e.g. EN8, SS304" autoCapitalize="characters" />
+        <View style={{ gap: 6 }}>
+          <Text style={s.label}>Quote type</Text>
+          <View style={[s.row, { gap: 8 }]}>
+            {SUPPLY_CHOICES.map(([value, label]) => (
+              <Pressable
+                key={value}
+                onPress={() => setD((x) => ({ ...x, supply: value }))}
+                style={[styles.supplyChip, d.supply === value && styles.supplyChipActive]}
+                accessibilityRole="radio"
+                accessibilityState={{ selected: d.supply === value }}
+              >
+                <Text style={{ fontSize: 14, color: d.supply === value ? colors.accentText : colors.text2, fontWeight: '600' }}>{label}</Text>
+              </Pressable>
+            ))}
+          </View>
+          <Text style={[s.muted, { fontSize: 12.5 }]}>{SUPPLY_CHOICES.find(([value]) => value === d.supply)?.[2]}</Text>
+        </View>
+        <Field
+          label={d.supply === 'JOB_WORK' ? 'Material (you send it)' : 'Material'}
+          value={d.material}
+          onChangeText={set('material')}
+          maxLength={255}
+          placeholder="e.g. EN8, SS304"
+          autoCapitalize="characters"
+        />
         <Field label="Quantities" value={d.quantities} onChangeText={set('quantities')} maxLength={80} placeholder="e.g. 100, 500, 1000" keyboardType="numbers-and-punctuation" />
         <Field label="Needed by (optional)" value={d.neededBy} onChangeText={set('neededBy')} maxLength={10} placeholder="YYYY-MM-DD" keyboardType="numbers-and-punctuation" />
         <FileRow label="2D drawing" kind="DRAWING" file={drawing} onPick={choose('DRAWING', setDrawing)} onRemove={() => setDrawing(null)} />
@@ -514,6 +549,8 @@ function QuoteForm({ onClose, onSent, onError }: { onClose: () => void; onSent: 
 const styles = StyleSheet.create({
   card: { backgroundColor: colors.surface, borderRadius: 14, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line, padding: 14, gap: 10 },
   badge: { paddingHorizontal: 10, paddingVertical: 4, borderRadius: 999 },
+  supplyChip: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 999, borderWidth: 1, borderColor: colors.lineStrong, backgroundColor: colors.surface },
+  supplyChipActive: { backgroundColor: colors.accentSoft, borderColor: colors.accent },
   price: { backgroundColor: colors.okSoft, borderRadius: 10, padding: 10, gap: 6 },
   msg: { maxWidth: '90%', paddingHorizontal: 10, paddingVertical: 7, borderRadius: 10 },
   msgShop: { alignSelf: 'flex-start', backgroundColor: colors.hover },
